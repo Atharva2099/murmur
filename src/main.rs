@@ -37,7 +37,10 @@ const PRESETS: [f32; 9] = [0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.5];
 const HOLD: f64 = 0.45;
 
 const WIDTH: f64 = 480.0;
+/// The least it is; it grows for a long sentence.
 const HEIGHT: f64 = 56.0;
+/// Text that never comes to a full stop would fill the screen otherwise.
+const MOST_LINES: isize = 10;
 
 struct Ui {
     tx: Sender<Cmd>,
@@ -298,6 +301,15 @@ fn act(tag: isize) {
     });
 }
 
+/// The bar's window at a new height, growing away from the nearer edge of the screen: up from the
+/// bottom, down from the top. The other edge stays, so it does not wander as it changes.
+fn grown(now: NSRect, tall: f64, screen: NSRect) -> NSRect {
+    let top = now.origin.y + now.size.height;
+    let upper = (now.origin.y + top) / 2.0 > screen.origin.y + screen.size.height / 2.0;
+    let y = if upper { top - tall } else { now.origin.y };
+    NSRect::new(NSPoint::new(now.origin.x, y), NSSize::new(now.size.width, tall))
+}
+
 fn symbol(name: &str, label: &str) -> Option<Retained<NSImage>> {
     NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), Some(&NSString::from_str(label)))
 }
@@ -332,16 +344,33 @@ impl Ui {
         self.close.setImage(symbol("xmark", close).as_deref());
         let (x, w) = if reading { (58.0, WIDTH - 212.0) } else { (24.0, WIDTH - 70.0) };
         self.line.setStringValue(&NSString::from_str(text));
-        // One line or two, with or without the source above: centred either way.
-        let room = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, 200.0));
-        let h = self.line.cell().map_or(33.0, |c| c.cellSizeForBounds(room).height).clamp(16.0, 33.0);
+        // The bar grows to hold all of it, and it is centred when there is room to spare.
+        let room = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, 1000.0));
+        let h = self.line.cell().map_or(33.0, |c| c.cellSizeForBounds(room).height).ceil();
         let above = if from.is_empty() { 0.0 } else { 13.0 };
-        let y = ((HEIGHT - h - above) / 2.0).round();
+        let tall = (h + above + 2.0 * 11.0).max(HEIGHT);
+        let y = if tall > HEIGHT { 11.0 } else { ((HEIGHT - h - above) / 2.0).round() };
+        self.resize(tall);
         self.line.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
         self.from.setFrameOrigin(NSPoint::new(x, y + h));
         self.from.setStringValue(&NSString::from_str(from));
         self.ring.fill_to(done);
         self.show();
+    }
+    fn resize(&self, tall: f64) {
+        let now = self.panel.frame();
+        let screen = self.panel.screen().map_or(now, |s| s.visibleFrame());
+        let to = grown(now, tall + 2.0 * dial::MARGIN, screen);
+        if to == now {
+            return;
+        }
+        // Gliding is only for a bar already in view.
+        if self.shown.get() && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+            unsafe { let _: () = msg_send![&*self.panel.animator(), setFrame: to, display: true]; }
+        } else {
+            self.panel.setFrame_display(to, true);
+        }
+        self.dial.follow(&self.rate, to);
     }
     /// At once, so the press is seen to have worked.
     fn looking(&self) {
@@ -529,7 +558,13 @@ fn build(mtm: MainThreadMarker, target: &Target, tx: Sender<Cmd>, press: Arc<Ato
 
     let back = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, WIDTH, HEIGHT));
     let root = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, WIDTH + 2.0 * dial::MARGIN, HEIGHT + 2.0 * dial::MARGIN));
-    root.addSubview(&dial::glass(mtm, rect(dial::MARGIN, dial::MARGIN, WIDTH, HEIGHT), HEIGHT / 2.0, &back));
+    let glass = dial::glass(mtm, rect(dial::MARGIN, dial::MARGIN, WIDTH, HEIGHT), HEIGHT / 2.0, &back);
+    let grow = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+    // The buttons keep to the middle as it grows.
+    let middle = NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxYMargin;
+    back.setAutoresizingMask(grow);
+    glass.setAutoresizingMask(grow);
+    root.addSubview(&glass);
     panel.setContentView(Some(&root));
 
     let dress = |b: Retained<NSButton>, name: &str, label: &str, tag: isize| {
@@ -539,6 +574,7 @@ fn build(mtm: MainThreadMarker, target: &Target, tx: Sender<Cmd>, press: Arc<Ato
         b.setToolTip(Some(&NSString::from_str(label)));
         b.setContentTintColor(Some(&NSColor::labelColor()));
         b.setTag(tag);
+        b.setAutoresizingMask(middle);
         unsafe {
             b.setTarget(Some(target));
             b.setAction(Some(sel!(act:)));
@@ -551,6 +587,7 @@ fn build(mtm: MainThreadMarker, target: &Target, tx: Sender<Cmd>, press: Arc<Ato
     };
     let play = button("pause.fill", "Pause or resume", TOGGLE, 14.0);
     let ring = dial::Ring::new(mtm, rect(10.0, 10.0, 36.0, 36.0));
+    ring.setAutoresizingMask(middle);
     back.addSubview_positioned_relativeTo(&ring, NSWindowOrderingMode::Below, Some(&play));
     let back_one = button("backward.fill", "Previous sentence", BACK, WIDTH - 148.0);
     let next = button("forward.fill", "Next sentence", NEXT, WIDTH - 118.0);
@@ -570,7 +607,7 @@ fn build(mtm: MainThreadMarker, target: &Target, tx: Sender<Cmd>, press: Arc<Ato
         t
     };
     let line = label(58.0, 10.0, WIDTH - 212.0, 36.0, 12.5, "");
-    line.setMaximumNumberOfLines(2);
+    line.setMaximumNumberOfLines(MOST_LINES);
     line.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     if let Some(c) = line.cell() {
         c.setWraps(true);
@@ -696,4 +733,18 @@ fn main() {
         let _ = tx.send(Cmd::Text(t, ""));
     }
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_bar_grows_away_from_the_edge() {
+        let r = |y, h| NSRect::new(NSPoint::new(10.0, y), NSSize::new(500.0, h));
+        let screen = r(0.0, 900.0);
+        // Low on the screen its foot stays; high up its top does. Back again, it is where it was.
+        assert_eq!(grown(r(20.0, 88.0), 150.0, screen), r(20.0, 150.0));
+        assert_eq!(grown(r(800.0, 88.0), 150.0, screen), r(738.0, 150.0));
+        assert_eq!(grown(r(738.0, 150.0), 88.0, screen), r(800.0, 88.0));
+    }
 }

@@ -318,6 +318,10 @@ fn backed(mtm: MainThreadMarker, frame: NSRect, radius: f64, content: &NSView) -
     let size = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
     let back: Retained<Backing> = unsafe { msg_send![super(Backing::alloc(mtm).set_ivars((radius, Cell::new(false)))), initWithFrame: size] };
     back.addSubview(content);
+    // All of it grows with the glass.
+    let both = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+    back.setAutoresizesSubviews(true);
+    back.setAutoresizingMask(both);
     if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
         let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
         g.setCornerRadius(radius);
@@ -401,8 +405,28 @@ impl Dial {
         if self.open.replace(true) {
             return;
         }
+        let still = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        self.face.ivars().spread.set(if still { 1.0 } else { 0.0 });
+        self.face.lay_out();
+        self.face.after(sel!(glide), 0.0);
+        if let Some(w) = knob.window() {
+            self.stand_by(knob, w.frame());
+        }
+        self.panel.setIgnoresMouseEvents(false);
+        self.panel.orderFrontRegardless();
+        self.panel.animator().setAlphaValue(1.0);
+    }
+
+    /// Stays clear of the bar as it grows to this frame.
+    pub fn follow(&self, knob: &NSButton, bar: NSRect) {
+        if self.open.get() {
+            self.stand_by(knob, bar);
+        }
+    }
+
+    fn stand_by(&self, knob: &NSButton, bar: NSRect) {
         let Some(w) = knob.window() else { return };
-        let (bar, k) = (w.frame(), w.convertRectToScreen(knob.convertRect_toView(knob.bounds(), None)));
+        let k = w.convertRectToScreen(knob.convertRect_toView(knob.bounds(), None));
         // Clear of the bar by a few points; both windows have a margin.
         let (mut x, mut y) = (k.origin.x + k.size.width / 2.0 - MID.0, bar.origin.y + bar.size.height - 2.0 * MARGIN + 6.0);
         if let Some(s) = w.screen() {
@@ -412,14 +436,7 @@ impl Dial {
                 y = bar.origin.y + 2.0 * MARGIN - 6.0 - SIZE.1;
             }
         }
-        let still = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        self.face.ivars().spread.set(if still { 1.0 } else { 0.0 });
-        self.face.lay_out();
-        self.face.after(sel!(glide), 0.0);
         self.panel.setFrameOrigin(NSPoint::new(x, y));
-        self.panel.setIgnoresMouseEvents(false);
-        self.panel.orderFrontRegardless();
-        self.panel.animator().setAlphaValue(1.0);
     }
 
     pub fn close(&self) {
