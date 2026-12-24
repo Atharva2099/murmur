@@ -1,0 +1,18 @@
+[package]
+name = "murmur-reader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+objc2 = "0.6.5"
+# Only what is used, as in Murmur: the default features link AppKit, CoreGraphics and more.
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "PDFPage", "PDFSelection", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSRange", "NSString", "NSURL", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

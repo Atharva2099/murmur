@@ -82,6 +82,8 @@ PDF and EPUB both produce the same thing, so the playback loop never needs to kn
 - Display with `PDFView`.
 - Put one- and two-column pages in reading order. Remove running headers, footers and page numbers only when they repeat across pages. Rejoin words hyphenated across lines and pages.
 - **When unsure, read the text.** v1 does not skip captions, tables or references, because a wrong guess silently drops real text.
+- **Equations:** one on its own line is spoken as "equation" and stays highlighted on the page; neighbouring equation lines count as one. Short inline maths is read as best it can be. This is an exception to reading everything, and it is announced, never silent.
+- **Figures:** loose labels inside a diagram or chart are spoken once as "figure", and the caption is still read. The skipped labels go on the removed list. Tables, and anything not clearly a figure, are read as text.
 - Highlight using PDFKit's `highlightedSelections`. Build a custom overlay only if that proves inadequate.
 - Click a sentence to start there. With text selected, Space reads just the selection. Dragging to select must not start playback.
 - Password-protected files prompt for the password, which is never saved.
@@ -96,6 +98,7 @@ PDF and EPUB both produce the same thing, so the playback loop never needs to kn
 - EPUB 2 and 3. Files with DRM are refused with a clear message.
 - Read ZIP entries in place; reject absolute and `..` paths; cap the size of each entry and the total.
 - Remove scripts, frames, objects, event handlers and external URLs, then wrap sentences in `<span data-s="N">`.
+- Equations follow the same rule as in PDFs: a displayed `<math>` block is spoken as "equation".
 - Show in a `WKWebView` with page JavaScript off, a strict content policy, and all outside navigation blocked. Serve images through a private URL scheme rather than embedding them as base64.
 - The reader's own small script runs in an isolated content world to highlight, scroll and report clicks.
 
@@ -109,11 +112,11 @@ If you scroll away while it is reading, following stops and a "Back to reading" 
 Each one ends with something you can judge. Stop at a failed check and rethink before moving on.
 
 ### 1. PDF extraction test
-A command-line tool, with no app window: `murmur-reader extract file.pdf` prints the sentences in reading order with page numbers.
+A command-line tool, with no app window: `murmur-reader extract file.pdf` prints the sentences in reading order with page numbers. It can also list everything it removed or replaced, so missing text is easy to spot.
 
 - Collect about 10 of your real PDFs: single-column and two-column papers, a book, slides, and something messy. Put them in `reader/samples/`, which git ignores.
 - Check that PDFKit's text and its character positions line up. Everything else depends on this.
-- Unit tests for reading order, headers, hyphens and sentences that cross pages, using invented page data.
+- Unit tests for reading order, headers, equations, hyphens and sentences that cross pages, using invented page data.
 
 **Done when:** you have read the output and would be happy to listen to at least 8 of the 10, with no body text missing in those 8. If not, look at another extraction library before building any UI.
 
