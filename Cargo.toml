@@ -1,0 +1,47 @@
+[package]
+name = "murmur"
+version = "0.3.1"
+edition = "2024"
+
+[dependencies]
+objc2 = "0.6.5"
+# Only what is used: the defaults link CloudKit, CoreData and CoreImage into the app.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
+    "NSAccessibility", "NSActionCell", "NSAnimation", "NSApplication", "NSAttributedString", "NSBezierPath", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent",
+    "NSFont", "NSFontDescriptor", "NSGlassEffectView", "NSGraphics", "NSHapticFeedback", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSParagraphStyle", "NSPasteboard",
+    "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSSound", "NSStatusBar", "NSStatusBarButton",
+    "NSStatusItem", "NSStringDrawing", "NSText", "NSTextField", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace",
+] }
+objc2-foundation = "0.3.2"
+# Accelerate runs the voice on Apple's matrix hardware: three times the speed for a quarter of the energy.
+ptts = { version = "=0.10.1", features = ["hf", "accelerate"], default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Everything but the voice is built for size.
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.xn]
+opt-level = 3
+[profile.release.package.xn-gemm]
+opt-level = 3
+[profile.release.package.xn-gemm-common]
+opt-level = 3
+[profile.release.package.xn-gemm-f32]
+opt-level = 3
+[profile.release.package.xn-gemm-f16]
+opt-level = 3
+[profile.release.package.ptts]
+opt-level = 3
+[profile.release.package.half]
+opt-level = 3
+[profile.release.package.rayon]
+opt-level = 3
+[profile.release.package.rayon-core]
+opt-level = 3
