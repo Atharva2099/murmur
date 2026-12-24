@@ -5,7 +5,7 @@ use crate::page::{Block, Kind, Page};
 use crate::text;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSRunningApplication, NSWorkspace};
-use objc2_foundation::{NSArray, NSURL, ns_string};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL, ns_string};
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::preprocess::Lang;
 use ptts::synth::{DeviceKind, Quant, Session, SpeechOptions, SpeechStream, Synth};
@@ -248,39 +248,70 @@ fn one_word(s: &str) -> bool {
     s.split_whitespace().count() == 1
 }
 
-/// The selection by way of the clipboard, which is put back as it was.
-fn copied(app: &App) -> Option<String> {
-    let pb = NSPasteboard::generalPasteboard();
-    let saved: Vec<Retained<NSPasteboardItem>> = pb
-        .pasteboardItems()
-        .map(|items| {
-            items.iter().map(|it| {
+/// Whether the clipboard is marked as holding a password or other secret by a password manager.
+pub fn pasteboard_concealed(pb: &NSPasteboard) -> bool {
+    const SECRET: &[&str] = &["org.nspasteboard.ConcealedType", "com.agilebits.onepassword"];
+    pb.types().is_some_and(|ts| ts.iter().any(|t| SECRET.contains(&t.to_string().as_str())))
+}
+
+/// The selection by way of the clipboard, which is put back as it was. All pasteboard access runs
+/// on the main thread; refuses to touch a clipboard that holds a concealed password.
+fn copied(app: &App, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+    let saved = mac::on_main_sync(|| {
+        let pb = NSPasteboard::generalPasteboard();
+        if pasteboard_concealed(&pb) {
+            return Err("Your clipboard holds a password, so Murmur won't use Copy here".to_string());
+        }
+        let items: Vec<Vec<(String, Vec<u8>)>> = pb
+            .pasteboardItems()
+            .map(|items| {
+                items.iter().map(|it| {
+                    it.types().iter().filter_map(|t| {
+                        let d = it.dataForType(&t)?;
+                        Some((t.to_string(), d.to_vec()))
+                    }).collect()
+                }).collect()
+            })
+            .unwrap_or_default();
+        Ok((pb.changeCount(), items))
+    })?;
+    let (before, saved) = saved;
+    app.send_copy();
+    let mut changed = false;
+    for _ in 0..20 {
+        if cancelled() {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        if mac::on_main_sync(|| NSPasteboard::generalPasteboard().changeCount()) != before {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let got = mac::on_main_sync(move || {
+        let pb = NSPasteboard::generalPasteboard();
+        let got = (!pasteboard_concealed(&pb))
+            .then(|| pb.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string()))
+            .flatten();
+        pb.clearContents();
+        if !saved.is_empty() {
+            let items: Vec<Retained<NSPasteboardItem>> = saved.into_iter().map(|entries| {
                 let copy = NSPasteboardItem::new();
-                for t in it.types().iter() {
-                    if let Some(d) = it.dataForType(&t) {
-                        copy.setData_forType(&d, &t);
-                    }
+                for (t, bytes) in entries {
+                    let data = NSData::with_bytes(&bytes);
+                    copy.setData_forType(&data, &NSString::from_str(&t));
                 }
                 copy
-            }).collect()
-        })
-        .unwrap_or_default();
-    let before = pb.changeCount();
-    app.send_copy();
-    let changed = (0..20).any(|_| {
-        std::thread::sleep(Duration::from_millis(20));
-        pb.changeCount() != before
+            }).collect();
+            let refs: Vec<_> = items.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
+            pb.writeObjects(&NSArray::from_retained_slice(&refs));
+        }
+        got
     });
-    if !changed {
-        return None;
-    }
-    let got = pb.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string());
-    pb.clearContents();
-    if !saved.is_empty() {
-        let refs: Vec<_> = saved.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
-        pb.writeObjects(&NSArray::from_retained_slice(&refs));
-    }
-    got.filter(|s| !s.trim().is_empty())
+    Ok(got.filter(|s| !s.trim().is_empty()))
 }
 
 /// Where the text being read came from. Empty for the clipboard or a file.
@@ -299,8 +330,6 @@ struct Source {
     /// The text view being read.
     field: Option<Cf>,
     picked: Option<Picked>,
-    /// The app could only give its selection by copying.
-    copied: bool,
     /// What the bar calls it.
     from: &'static str,
 }
@@ -366,16 +395,17 @@ impl Source {
             && (pieces.is_empty() || pieces.iter().step_by(step).any(|p| p.frame().is_some()))
     }
 
-    /// What is selected now, if it can be seen.
+    /// What is selected now, if it can be seen. Never sends Cmd+C here, so pausing is instant.
     fn selected(&self, app: &App) -> Option<Picked> {
-        if self.copied {
-            return copied(app).map(|t| Picked::new(&t, None));
+        let v = app.text_view();
+        if v.secret {
+            return None;
         }
         if let Some(web) = self.web.clone().or_else(|| app.focused_page()) {
             let (t, m) = visible_selection(app, &web, self.view())?;
             return Some(Picked::new(&t, Some(&m)));
         }
-        app.text_view().picked.map(|t| Picked::new(&t, None))
+        v.picked.map(|t| Picked::new(&t, None))
     }
 }
 
@@ -430,8 +460,12 @@ const SELECT: &str = "Nothing to read here. Select some text first";
 
 /// Decides what to read: visible selected text, or what is on screen. Never text out of sight.
 fn find(app: &App, cancelled: &dyn Fn() -> bool) -> Result<Found, String> {
+    if app.text_view().secret {
+        return Err("Murmur doesn't read passwords".into());
+    }
     let mut src = Source::new(app);
-    src.web = app.web_area(is_browser(app.pid), cancelled);
+    let browser = is_browser(app.pid);
+    src.web = app.web_area(browser, cancelled);
     src.page = app.focused_page();
     if let Some(web) = src.web.clone() {
         let picked = visible_selection(app, &web, src.view());
@@ -468,7 +502,7 @@ fn find(app: &App, cancelled: &dyn Fn() -> bool) -> Result<Found, String> {
             src.from = "Selection";
             return found(plain(word, 0).0, 0, src);
         }
-        if let Some((keep, (block, byte))) = view.and_then(|v| page.choose(&v, at, is_browser(app.pid))) {
+        if let Some((keep, (block, byte))) = view.and_then(|v| page.choose(&v, at, browser)) {
             let before = keep[..block].iter().filter(|k| **k).count();
             let blocks = page.blocks.into_iter().zip(keep).filter(|b| b.1).map(|b| b.0).collect();
             let (doc, i) = sentences(blocks, Some((before, byte)));
@@ -508,8 +542,7 @@ fn find(app: &App, cancelled: &dyn Fn() -> bool) -> Result<Found, String> {
     if let Some(t) = &v.picked {
         return found(plain(t, 0).0, 0, src);
     }
-    let t = copied(app).ok_or(SELECT)?;
-    src.copied = true;
+    let t = copied(app, cancelled)?.ok_or(SELECT)?;
     src.picked = Some(Picked::new(&t, None));
     found(plain(&t, 0).0, 0, src)
 }
@@ -547,8 +580,6 @@ struct Engine<F: Fn(Event)> {
     title: Option<String>,
     up: bool,
     quiet: Instant,
-    /// Apps asked to describe their pages, to be told when that is no longer needed.
-    woken: Vec<App>,
     /// The system's permission dialog was shown.
     asked: bool,
     /// Being heard, and since when.
@@ -563,13 +594,15 @@ struct Engine<F: Fn(Event)> {
     paused: bool,
     /// Paused at the end of a sentence, for the listener to ask for the next.
     waiting: bool,
+    /// Waiting for the audio pipeline to finish playing the final buffered audio.
+    draining: bool,
     shown: Option<usize>,
 }
 
 pub fn run(rx: Receiver<Cmd>, set: Settings, press: Arc<AtomicU32>, ui: impl Fn(Event)) {
     let mut e = Engine {
-        set, ui, voice: None, doc: vec![], src: Source::default(), press, placed: Instant::now(), aim: None, title: None, up: true, quiet: Instant::now(), woken: vec![], asked: false, cur: 0, since: Instant::now(), next: 0, stream: None,
-        batch: vec![], player: None, started: false, paused: false, waiting: false, shown: None,
+        set, ui, voice: None, doc: vec![], src: Source::default(), press, placed: Instant::now(), aim: None, title: None, up: true, quiet: Instant::now(), asked: false, cur: 0, since: Instant::now(), next: 0, stream: None,
+        batch: vec![], player: None, started: false, paused: false, waiting: false, draining: false, shown: None,
     };
     loop {
         let cmd = if e.has_work() {
@@ -581,31 +614,30 @@ pub fn run(rx: Receiver<Cmd>, set: Settings, press: Arc<AtomicU32>, ui: impl Fn(
         } else {
             // Paused, the line still follows its paragraph for a while.
             let resting = !e.playing() && !e.doc.is_empty() && e.src.window.is_some() && e.quiet.elapsed() < UNLOAD;
-            let wait = if e.playing() { Duration::from_millis(80) } else if resting { Duration::from_millis(300) } else { UNLOAD };
-            match rx.recv_timeout(wait) {
-                Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => {
-                    if resting {
-                        e.place();
-                        if e.quiet.elapsed() >= UNLOAD {
-                            (e.ui)(Event::Spot(None));
-                        }
-                    } else if !e.playing() {
-                        // Whatever is queued still plays on resume; the rest is made again.
-                        e.stream = None;
-                        e.voice = None;
-                        mac::give_back_memory();
-                        if e.doc.is_empty() {
-                            e.woken.drain(..).for_each(|a| a.rest());
-                            match rx.recv() {
-                                Ok(c) => { e.handle(c); }
-                                Err(_) => return,
-                            }
-                        }
-                    }
-                    None
+            // Nothing left to play, follow, or unload: wait with zero wake-ups.
+            if !e.playing() && !resting && e.voice.is_none() && e.player.is_none() {
+                match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
+            } else {
+                let wait = if e.playing() { Duration::from_millis(80) } else if resting { Duration::from_millis(300) } else { UNLOAD };
+                match rx.recv_timeout(wait) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if resting {
+                            e.place();
+                            if e.quiet.elapsed() >= UNLOAD {
+                                (e.ui)(Event::Spot(None));
+                                e.unload();
+                            }
+                        } else if !e.playing() {
+                            e.unload();
+                        }
+                        None
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
             }
         };
         if let Some(c) = cmd {
@@ -623,9 +655,10 @@ impl<F: Fn(Event)> Engine<F> {
     }
     fn has_work(&self) -> bool {
         self.playing()
+            && !self.draining
             && self.next < self.doc.len()
             && (self.set.auto_next || self.next <= self.cur)
-            && self.player.as_ref().is_some_and(|p| p.left() < AHEAD)
+            && self.player.as_ref().is_some_and(|p| p.left() < AHEAD * self.set.speed)
     }
 
     fn handle(&mut self, c: Cmd) {
@@ -639,10 +672,10 @@ impl<F: Fn(Event)> Engine<F> {
                 if !was_paused {
                     self.handle(Cmd::Toggle);
                 }
-                let fresh = mac::trusted(false) && {
+                let fresh = mac::trusted(false) && objc2::rc::autoreleasepool(|_| {
                     let app = App::new(pid);
                     !self.src.is_here(pid, &self.doc) || self.src.selected(&app).is_some_and(|p| p.differs(self.src.picked.as_ref()))
-                };
+                });
                 if fresh {
                     self.read(pid, press);
                 } else {
@@ -659,7 +692,11 @@ impl<F: Fn(Event)> Engine<F> {
             }
             Cmd::Text(t, from) => {
                 let (doc, _) = plain(&t, 0);
-                self.open(Found { doc, at: 0, src: Source { picked: Some(Picked::new(&t, None)), from, ..Default::default() } })
+                if doc.is_empty() {
+                    (self.ui)(Event::Note("Nothing readable in that".into()));
+                } else {
+                    self.open(Found { doc, at: 0, src: Source { picked: Some(Picked::new(&t, None)), from, ..Default::default() } });
+                }
             }
             Cmd::Stop => self.stop(),
             Cmd::Toggle if self.waiting => {
@@ -667,13 +704,16 @@ impl<F: Fn(Event)> Engine<F> {
                 self.aim_here()
             }
             Cmd::Toggle if !self.doc.is_empty() => {
+                if self.paused && self.player.is_none() {
+                    return self.jump(self.cur as isize);
+                }
                 self.paused = !self.paused;
                 self.quiet = Instant::now();
                 if let Some(p) = &self.player {
                     if self.paused {
                         p.pause()
-                    } else if self.started {
-                        p.start();
+                    } else if self.started && !p.start() {
+                        return self.jump(self.cur as isize);
                     }
                 }
                 (self.ui)(Event::Playing(!self.paused));
@@ -723,8 +763,8 @@ impl<F: Fn(Event)> Engine<F> {
         let cancelled = move || latest.load(Ordering::Relaxed) != press;
         let app = App::new(pid);
         let got = if cancelled() { Err(String::new()) } else { objc2::rc::autoreleasepool(|_| find(&app, &cancelled)) };
-        if app.woke.get().is_some() && !self.woken.iter().any(|a| a.pid == pid) {
-            self.woken.push(app.clone());
+        if let Some(name) = app.woke.get() {
+            mac::remember_woken(pid, name);
         }
         // Another press, or the user went elsewhere meanwhile: that page is no longer wanted.
         let left = |s: &Source| !app.in_front() || app.window() != s.window || matches!((app.focused_page(), &s.page), (Some(a), Some(b)) if a != *b);
@@ -750,7 +790,7 @@ impl<F: Fn(Event)> Engine<F> {
         if to >= self.doc.len() {
             return self.finish();
         }
-        (self.cur, self.next, self.started, self.paused, self.waiting) = (to, to, false, false, false);
+        (self.cur, self.next, self.started, self.paused, self.waiting, self.draining) = (to, to, false, false, false, false);
         self.since = Instant::now();
         self.aim = None;
         self.shown = None;
@@ -783,6 +823,23 @@ impl<F: Fn(Event)> Engine<F> {
         self.aim = None;
         self.paused = false;
         self.waiting = false;
+        self.draining = false;
+    }
+
+    /// Drops the voice model and audio queue while idle or long-paused, resetting the sentence
+    /// stream so a later resume starts cleanly without replaying or splicing partial audio.
+    fn unload(&mut self) {
+        self.stream = None;
+        self.batch.clear();
+        self.player = None;
+        self.started = false;
+        self.draining = false;
+        self.next = self.cur;
+        self.voice = None;
+        mac::give_back_memory();
+        if self.doc.is_empty() {
+            mac::rest_all();
+        }
     }
 
     fn stop(&mut self) {
@@ -798,6 +855,12 @@ impl<F: Fn(Event)> Engine<F> {
     /// Makes a little more speech if there is room, and keeps the screen in step with the sound.
     fn step(&mut self) -> Result<(), String> {
         if !self.playing() {
+            return Ok(());
+        }
+        if self.draining {
+            if self.player.as_ref().is_none_or(|p| !p.is_running()) {
+                self.finish();
+            }
             return Ok(());
         }
         if self.has_work() {
@@ -843,7 +906,14 @@ impl<F: Fn(Event)> Engine<F> {
                 self.since = Instant::now();
                 self.show();
             }
-            None if self.started && self.next >= self.doc.len() => self.finish(),
+            None if self.started && self.next >= self.doc.len() => {
+                if let Some(p) = &self.player {
+                    p.drain();
+                    self.draining = true;
+                } else {
+                    self.finish();
+                }
+            }
             None if self.started && !self.set.auto_next && self.next > self.cur => {
                 (self.paused, self.waiting, self.quiet) = (true, true, Instant::now());
                 self.line();
@@ -988,8 +1058,8 @@ mod tests {
             set: Settings { voice: "Everly".into(), speed: 1.0, auto_next: false, follow: false },
             ui: |e| if let Event::Line { at, .. } = e { lines.borrow_mut().push(at) },
             voice: None, doc, src: Source::default(), press: Arc::default(), placed: Instant::now(), aim: None, title: None, up: true,
-            quiet: Instant::now(), woken: vec![], asked: false, cur: 0, since: Instant::now(), next: 1, stream: None, batch: vec![],
-            player: Some(p), started: true, paused: false, waiting: false, shown: None,
+            quiet: Instant::now(), asked: false, cur: 0, since: Instant::now(), next: 1, stream: None, batch: vec![],
+            player: Some(p), started: true, paused: false, waiting: false, draining: false, shown: None,
         };
         let end = Instant::now() + Duration::from_secs(5);
         while !e.waiting && Instant::now() < end {
@@ -1000,6 +1070,62 @@ mod tests {
         e.handle(Cmd::Toggle);
         assert!(!e.waiting);
         assert_eq!(*lines.borrow(), [1, 2]);
+    }
+    #[test]
+    fn unload_while_paused_resets_cleanly() {
+        let (doc, _) = plain("One is here.\n\nTwo is here.", 0);
+        let mut e = Engine {
+            set: Settings { voice: "Everly".into(), speed: 1.0, auto_next: true, follow: false },
+            ui: |_| {},
+            voice: None, doc, src: Source::default(), press: Arc::default(), placed: Instant::now(), aim: None, title: None, up: true,
+            quiet: Instant::now(), asked: false, cur: 0, since: Instant::now(), next: 1, stream: None, batch: vec![0.1; 100],
+            player: Player::new(24000, 1.0).ok(), started: true, paused: true, waiting: false, draining: false, shown: None,
+        };
+        e.unload();
+        assert!(e.player.is_none() && e.batch.is_empty() && !e.started && e.next == e.cur);
+    }
+    #[test]
+    fn empty_text_shows_note_not_done() {
+        let notes = std::cell::RefCell::new(vec![]);
+        let done = std::cell::Cell::new(false);
+        let mut e = Engine {
+            set: Settings { voice: "Everly".into(), speed: 1.0, auto_next: true, follow: false },
+            ui: |ev| match ev {
+                Event::Note(m) => notes.borrow_mut().push(m),
+                Event::Done => done.set(true),
+                _ => {}
+            },
+            voice: None, doc: vec![], src: Source::default(), press: Arc::default(), placed: Instant::now(), aim: None, title: None, up: true,
+            quiet: Instant::now(), asked: false, cur: 0, since: Instant::now(), next: 0, stream: None, batch: vec![],
+            player: None, started: false, paused: false, waiting: false, draining: false, shown: None,
+        };
+        e.handle(Cmd::Text("--- • 🎉".into(), "Clipboard"));
+        assert!(!done.get() && notes.borrow().len() == 1);
+    }
+    #[test]
+    fn finish_drains_audio_before_done() {
+        let Ok(p) = Player::new(24000, 2.5) else { return };
+        let done = std::cell::Cell::new(false);
+        let (doc, _) = plain("One short sentence.", 0);
+        p.push(0, &quiet(300));
+        if !p.start() {
+            return;
+        }
+        let mut e = Engine {
+            set: Settings { voice: "Everly".into(), speed: 2.5, auto_next: true, follow: false },
+            ui: |ev| if matches!(ev, Event::Done) { done.set(true) },
+            voice: None, doc, src: Source::default(), press: Arc::default(), placed: Instant::now(), aim: None, title: None, up: true,
+            quiet: Instant::now(), asked: false, cur: 0, since: Instant::now(), next: 1, stream: None, batch: vec![],
+            player: Some(p), started: true, paused: false, waiting: false, draining: false, shown: None,
+        };
+        let mut saw_drain = false;
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done.get() && Instant::now() < end {
+            e.step().unwrap();
+            saw_drain |= e.draining;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_drain && done.get());
     }
     #[test]
     fn only_gaps_in_names_close() {

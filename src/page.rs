@@ -170,7 +170,7 @@ impl<E: Clone> Walk<E> {
         }
     }
 
-    fn walk(&mut self, n: &Node<E>, link: bool, kind: Kind) {
+    fn walk(&mut self, n: &Node<E>, link: bool, kind: Kind, inline_ctx: bool) {
         self.n += 1;
         let start = self.n;
         if n.role == "AXStaticText" {
@@ -183,15 +183,28 @@ impl<E: Clone> Walk<E> {
             self.add(&n.text, n, link, kind);
             return;
         }
-        // Footnote markers.
+        // Footnote markers and powers.
         if n.subrole == "AXSuperscriptStyleGroup" {
             let t = flat(n);
-            if t.contains('[') || n.kids.iter().any(|k| k.role == "AXLink") {
+            let trimmed = t.trim();
+            if trimmed.is_empty() || t.contains('[') || n.kids.iter().any(|k| k.role == "AXLink") {
                 return;
             }
-            // 10⁶ must not come out as 106.
-            if t.trim().trim_start_matches(['-', '−']).bytes().all(|b| b.is_ascii_digit()) {
-                self.add(&format!(" to the power of {}", t.trim()), n, link, kind);
+            // 10⁶ and x² must not come out as 106, while "sentence.1" and "claim2" are footnotes.
+            let digits = trimmed.trim_start_matches(['-', '−']);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let base = self.run.as_ref().map_or("", |b| b.text.as_str());
+                let last = base.chars().next_back();
+                let single_var = last.is_some_and(char::is_alphabetic)
+                    && base[..base.len() - last.unwrap().len_utf8()].chars().next_back().is_none_or(|c| !c.is_alphabetic());
+                if last.is_some_and(|c| c.is_ascii_digit() || c == ')') || single_var {
+                    if let Some(b) = &mut self.run {
+                        if !b.text.ends_with(' ') {
+                            b.text.push(' ');
+                        }
+                    }
+                    self.add(&format!("to the power of {trimmed}"), n, link, kind);
+                }
                 return;
             }
         }
@@ -201,9 +214,9 @@ impl<E: Clone> Walk<E> {
         }
         if n.subrole == "AXCodeStyleGroup" {
             let t = flat(n);
-            // Inline code is a word; a listing is not something to listen to.
-            if !t.trim().contains('\n') && t.len() < 60 && self.run.is_some() {
-                n.kids.iter().for_each(|k| self.walk(k, link, kind));
+            // Inline code is a word; a standalone listing is not something to listen to.
+            if !t.trim().contains('\n') && t.len() < 60 && (self.run.is_some() || inline_ctx) {
+                n.kids.iter().for_each(|k| self.walk(k, link, kind, true));
             }
             return;
         }
@@ -223,8 +236,13 @@ impl<E: Clone> Walk<E> {
             class: n.class.split_whitespace().next().unwrap_or("").to_string(),
         });
         let parent = self.open.replace(slot);
+        let has_prose = (is_inline && inline_ctx)
+            || n.kids.iter().any(|k| {
+                (k.role == "AXStaticText" && !k.text.trim().is_empty())
+                    || (inline(&k.role, &k.subrole) && !flat(k).trim().is_empty())
+            });
         for k in &n.kids {
-            self.walk(k, link || n.role == "AXLink", kind);
+            self.walk(k, link || n.role == "AXLink", kind, has_prose);
         }
         if !is_inline {
             self.flush();
@@ -248,7 +266,7 @@ pub struct Page<E> {
 impl<E: Clone> Page<E> {
     pub fn new(root: &Node<E>) -> Page<E> {
         let mut w = Walk { n: 0, areas: vec![], blocks: vec![], run: None, open: None };
-        root.kids.iter().for_each(|k| w.walk(k, false, Kind::Body));
+        root.kids.iter().for_each(|k| w.walk(k, false, Kind::Body, false));
         w.flush();
         Page { blocks: w.blocks, areas: w.areas }
     }
@@ -530,6 +548,19 @@ pub mod tests {
     #[test]
     fn a_misnamed_wrapper_is_not_noise() {
         assert_eq!(texts(n("AXWebArea", "", "", vec![n("AXGroup", "", "newsletter-page", vec![h("Issue 5"), p(P1), p(P2)])])), ["Issue 5", P1, P2]);
+    }
+    #[test]
+    fn inline_code_and_superscripts() {
+        let code = |s: &str| n("AXGroup", "AXCodeStyleGroup", "", vec![t(s)]);
+        let sup = |s: &str| n("AXGroup", "AXSuperscriptStyleGroup", "", if s.is_empty() { vec![] } else { vec![t(s)] });
+        let out = |kids: Vec<N>| Page::new(&n("AXWebArea", "", "", kids)).blocks.into_iter().map(|b| b.text).collect::<Vec<_>>();
+        // Paragraph-initial inline code stays; a standalone single-line code block is still skipped.
+        assert_eq!(out(vec![n("AXGroup", "", "", vec![code("AudioQueueDispose"), t(" frees the queue.")])]), ["AudioQueueDispose frees the queue."]);
+        assert_eq!(out(vec![n("AXGroup", "", "", vec![code("cargo build --release")])]), Vec::<String>::new());
+        assert_eq!(out(vec![n("AXGroup", "", "", vec![t("Run "), code("cargo test"), t(" now.")])]), ["Run cargo test now."]);
+        // Powers stay, empty superscripts and plain numeric footnotes go.
+        assert_eq!(out(vec![n("AXGroup", "", "", vec![t("About 10"), sup("6"), t(" and x"), sup("2"), t(" end."), sup("1"), sup("")])]), ["About 10 to the power of 6 and x to the power of 2 end."]);
+        assert_eq!(out(vec![n("AXGroup", "", "", vec![t("This claim"), sup("2"), t(" holds on the 1"), sup("st"), t(" try.")])]), ["This claim holds on the 1st try."]);
     }
     #[test]
     fn pointing_at_filtered_text_still_works() {

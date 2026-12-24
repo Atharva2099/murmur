@@ -308,8 +308,9 @@ impl App {
             return Some(w);
         }
         let win = self.window()?;
-        if let Some(w) = biggest_web_area(&win).filter(has_content) {
-            return Some(w);
+        let existing = biggest_web_area(&win);
+        if existing.as_ref().is_some_and(has_content) {
+            return existing;
         }
         // Typing in a native document: there is no page to wait for.
         if self.focused().is_some_and(|f| f.attr_str("AXRole").as_deref() == Some("AXTextArea")) {
@@ -318,27 +319,33 @@ impl App {
         // Electron takes the first name, browsers only the second. Never both: Chromium counts the
         // requests, and each one starts its wait again.
         let electron = self.el.attr("AXManualAccessibility");
+        let chromium = browser || electron.is_some();
+        // Native apps with no web view at all (Preview, Finder, Xcode, etc.) have nothing to wake.
+        if !chromium && existing.is_none() {
+            return None;
+        }
         let name = if electron.is_some() { "AXManualAccessibility" } else { "AXEnhancedUserInterface" };
-        let ours = electron.as_ref().is_none_or(|v| !v.is_true());
+        // Check the attribute we are actually about to change, so we never disable one owned by VoiceOver.
+        let current = electron.or_else(|| self.el.attr(name));
+        let ours = current.as_ref().is_none_or(|v| !v.is_true());
         if ours {
             self.set(name, true);
         }
         // Chromium acts two seconds after being asked, and not at all if the request is withdrawn
         // before then. Other apps have no page, or have it sooner.
-        let chromium = browser || electron.is_some();
         let end = Instant::now() + Duration::from_millis(if chromium { 5000 } else { 1200 });
         let mut found = None;
         while found.is_none() && !cancelled() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
             found = biggest_web_area(&win).filter(has_content);
         }
-        if found.is_some() {
+        if found.is_some() && !cancelled() {
             // One more beat for the rest of the tree.
             std::thread::sleep(Duration::from_millis(250));
         }
         if ours {
             // Withdrawn, Chromium takes the page away again, so it stays on until `rest`.
-            if found.is_some() && chromium {
+            if found.is_some() && chromium && !cancelled() {
                 self.woke.set(Some(name));
             } else {
                 self.set(name, false);
@@ -389,12 +396,27 @@ impl App {
         page
     }
 
-    /// Lets the app stop describing its pages, which costs it memory and time.
-    pub fn rest(&self) {
-        if let Some(name) = self.woke.take() {
-            self.set(name, false);
-        }
+}
+
+static WOKEN: Mutex<Vec<(i32, &'static str)>> = Mutex::new(Vec::new());
+
+/// Remembers an app we woke so it can be put back to rest when idle or when Murmur quits.
+pub fn remember_woken(pid: i32, name: &'static str) {
+    let mut w = WOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.iter().any(|&(p, _)| p == pid) {
+        w.push((pid, name));
     }
+}
+
+/// Lets every woken app stop describing its pages.
+pub fn rest_all() {
+    let items: Vec<_> = std::mem::take(&mut *WOKEN.lock().unwrap_or_else(|e| e.into_inner()));
+    for (pid, name) in items {
+        App::new(pid).set(name, false);
+    }
+}
+
+impl App {
 
     pub fn text_view(&self) -> TextView {
         let Some(f) = self.focused() else { return TextView::default() };
@@ -578,6 +600,13 @@ unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(q: Ref, ctx: *mut c_void, f: extern "C" fn(*mut c_void));
 }
+/// Runs `f` on the main thread and waits for its result. Only for background threads.
+pub fn on_main_sync<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    on_main(move || { let _ = tx.send(f()); });
+    rx.recv().expect("main queue closed")
+}
+
 pub fn on_main(f: impl FnOnce() + Send + 'static) {
     extern "C" fn run(p: *mut c_void) {
         let f = unsafe { Box::from_raw(p as *mut Box<dyn FnOnce() + Send>) };
@@ -612,16 +641,28 @@ struct Buffer {
 unsafe extern "C" {
     fn AudioQueueNewOutput(f: *const Format, cb: extern "C" fn(*mut c_void, Ref, *mut Buffer), u: *mut c_void, rl: Ref, mode: Ref, flags: u32, out: *mut Ref) -> i32;
     fn AudioQueueAllocateBuffer(q: Ref, n: u32, out: *mut *mut Buffer) -> i32;
-    fn AudioQueueFreeBuffer(q: Ref, b: *mut Buffer) -> i32;
     fn AudioQueueEnqueueBuffer(q: Ref, b: *mut Buffer, n: u32, d: Ref) -> i32;
     fn AudioQueueStart(q: Ref, t: Ref) -> i32;
     fn AudioQueuePause(q: Ref) -> i32;
+    fn AudioQueueStop(q: Ref, now: u8) -> i32;
     fn AudioQueueDispose(q: Ref, now: u8) -> i32;
+    fn AudioQueueGetProperty(q: Ref, id: u32, out: *mut c_void, n: *mut u32) -> i32;
     fn AudioQueueSetProperty(q: Ref, id: u32, d: *const c_void, n: u32) -> i32;
     fn AudioQueueSetParameter(q: Ref, id: u32, v: f32) -> i32;
 }
 
-type Queued = Mutex<VecDeque<(usize, usize)>>;
+/// Fixed buffer size: 0.25 s at 24 kHz, reused instead of freeing while the queue is running.
+const CHUNK: usize = 6000;
+
+#[derive(Default)]
+struct QueueState {
+    queued: VecDeque<(usize, usize)>,
+    free: Vec<*mut Buffer>,
+}
+// AudioQueue buffers are owned by the queue and only moved under this lock.
+unsafe impl Send for QueueState {}
+
+type Queued = Mutex<QueueState>;
 
 /// Plays mono samples and knows which sentence is being heard.
 pub struct Player {
@@ -630,10 +671,11 @@ pub struct Player {
     rate: f32,
 }
 
-extern "C" fn played(u: *mut c_void, q: Ref, b: *mut Buffer) {
+extern "C" fn played(u: *mut c_void, _q: Ref, b: *mut Buffer) {
     unsafe {
-        (*(u as *const Queued)).lock().unwrap().pop_front();
-        AudioQueueFreeBuffer(q, b);
+        let mut s = (*(u as *const Queued)).lock().unwrap();
+        s.queued.pop_front();
+        s.free.push(b);
     }
 }
 
@@ -658,31 +700,34 @@ impl Player {
         p.speed(speed);
         Ok(p)
     }
-    fn queue(&self) -> std::sync::MutexGuard<'_, VecDeque<(usize, usize)>> {
+    fn state(&self) -> std::sync::MutexGuard<'_, QueueState> {
         unsafe { (*self.queued).lock().unwrap() }
     }
     pub fn push(&self, sentence: usize, pcm: &[f32]) {
-        let n = (pcm.len() * 4) as u32;
-        let mut b = std::ptr::null_mut();
-        unsafe {
-            if n == 0 || AudioQueueAllocateBuffer(self.q, n, &mut b) != 0 {
-                return;
-            }
-            std::ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), (*b).data.cast(), n as usize);
-            (*b).len = n;
-            self.queue().push_back((sentence, pcm.len()));
-            if AudioQueueEnqueueBuffer(self.q, b, 0, std::ptr::null()) != 0 {
-                self.queue().pop_back();
-                AudioQueueFreeBuffer(self.q, b);
+        for chunk in pcm.chunks(CHUNK) {
+            let n = (chunk.len() * 4) as u32;
+            let mut b = self.state().free.pop().unwrap_or(std::ptr::null_mut());
+            unsafe {
+                if b.is_null() && AudioQueueAllocateBuffer(self.q, (CHUNK * 4) as u32, &mut b) != 0 {
+                    return;
+                }
+                std::ptr::copy_nonoverlapping(chunk.as_ptr().cast::<u8>(), (*b).data.cast(), n as usize);
+                (*b).len = n;
+                self.state().queued.push_back((sentence, chunk.len()));
+                if AudioQueueEnqueueBuffer(self.q, b, 0, std::ptr::null()) != 0 {
+                    let mut s = self.state();
+                    s.queued.pop_back();
+                    s.free.push(b);
+                }
             }
         }
     }
-    /// Seconds of speech not yet heard.
+    /// Seconds of speech not yet heard (at 1x speed).
     pub fn left(&self) -> f32 {
-        self.queue().iter().map(|b| b.1).sum::<usize>() as f32 / self.rate
+        self.state().queued.iter().map(|b| b.1).sum::<usize>() as f32 / self.rate
     }
     pub fn sentence(&self) -> Option<usize> {
-        self.queue().front().map(|b| b.0)
+        self.state().queued.front().map(|b| b.0)
     }
     pub fn start(&self) -> bool {
         unsafe { AudioQueueStart(self.q, std::ptr::null()) == 0 }
@@ -690,13 +735,21 @@ impl Player {
     pub fn pause(&self) {
         unsafe { AudioQueuePause(self.q) };
     }
+    /// Lets whatever is still in the output pipeline finish playing.
+    pub fn drain(&self) {
+        unsafe { AudioQueueStop(self.q, 0) };
+    }
+    pub fn is_running(&self) -> bool {
+        let (mut r, mut size) = (0u32, 4u32);
+        unsafe { AudioQueueGetProperty(self.q, code(b"aqrn"), (&raw mut r).cast(), &raw mut size) == 0 && r != 0 }
+    }
     pub fn speed(&self, s: f32) {
         unsafe { AudioQueueSetParameter(self.q, 2, s) };
     }
 }
 impl Drop for Player {
     fn drop(&mut self) {
-        // Returns once no callback can run, so the queue it uses can go.
+        // Returns once no callback can run, and frees every buffer the queue allocated.
         unsafe {
             AudioQueueDispose(self.q, 1);
             drop(Box::from_raw(self.queued));

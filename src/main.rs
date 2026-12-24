@@ -73,6 +73,8 @@ struct Ui {
     press: Arc<AtomicU32>,
     /// Counts what was shown, so a note only hides itself.
     turn: Cell<u32>,
+    /// Remembered edge of the bar so tall sentences crossing the screen midpoint never drift it.
+    anchor: Cell<Option<Anchor>>,
     _status: Retained<NSStatusItem>,
 }
 
@@ -137,6 +139,12 @@ define_class!(
         #[unsafe(method(menuNeedsUpdate:))]
         fn refresh(&self, menu: &NSMenu) {
             ui(|u| u.fill(menu, self));
+        }
+    }
+    unsafe impl NSApplicationDelegate for Target {
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _note: &NSNotification) {
+            mac::rest_all();
         }
     }
 );
@@ -251,7 +259,12 @@ fn act(tag: isize) {
                 }
             }
             CLIPBOARD => {
-                let t = NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString });
+                u.press.fetch_add(1, Ordering::Relaxed);
+                let pb = NSPasteboard::generalPasteboard();
+                if engine::pasteboard_concealed(&pb) {
+                    return u.note("Murmur doesn't read passwords", 4.0);
+                }
+                let t = pb.stringForType(unsafe { NSPasteboardTypeString });
                 match t.map(|t| t.to_string()).filter(|t| !t.trim().is_empty()) {
                     Some(t) => send(Cmd::Text(t, "Clipboard")),
                     None => u.note("Nothing copied", 4.0),
@@ -301,12 +314,43 @@ fn act(tag: isize) {
     });
 }
 
-/// The bar's window at a new height, growing away from the nearer edge of the screen: up from the
-/// bottom, down from the top. The other edge stays, so it does not wander as it changes.
-fn grown(now: NSRect, tall: f64, screen: NSRect) -> NSRect {
-    let top = now.origin.y + now.size.height;
-    let upper = (now.origin.y + top) / 2.0 > screen.origin.y + screen.size.height / 2.0;
-    let y = if upper { top - tall } else { now.origin.y };
+/// Which edge of the bar stays put as sentences change height: bottom in the lower half of the
+/// screen, top in the upper half. Remembered across resizes so a tall sentence crossing the
+/// middle never flips the anchor and makes the bar drift.
+#[derive(Clone, Copy)]
+struct Anchor {
+    upper: bool,
+    /// Where the anchored edge belongs when unconstrained.
+    edge: f64,
+    /// Where the anchored edge was last placed (differs from `edge` only while clamped to screen).
+    placed: f64,
+}
+impl Anchor {
+    fn from(frame: NSRect, screen: NSRect) -> Anchor {
+        let top = frame.origin.y + frame.size.height;
+        let upper = (frame.origin.y + top) / 2.0 > screen.origin.y + screen.size.height / 2.0;
+        let edge = if upper { top } else { frame.origin.y };
+        Anchor { upper, edge, placed: edge }
+    }
+    fn matches(self, frame: NSRect) -> bool {
+        let edge = if self.upper { frame.origin.y + frame.size.height } else { frame.origin.y };
+        let lo = self.edge.min(self.placed) - 1.5;
+        let hi = self.edge.max(self.placed) + 1.5;
+        edge >= lo && edge <= hi
+    }
+}
+
+/// The bar's window at a new height, growing away from its anchored edge and staying on screen.
+fn grown(now: NSRect, tall: f64, screen: NSRect, anchor: &mut Option<Anchor>) -> NSRect {
+    let mut a = match *anchor {
+        Some(a) if a.matches(now) => a,
+        _ => Anchor::from(now, screen),
+    };
+    let raw_y = if a.upper { a.edge - tall } else { a.edge };
+    let max_y = (screen.origin.y + screen.size.height - tall).max(screen.origin.y);
+    let y = raw_y.clamp(screen.origin.y, max_y);
+    a.placed = if a.upper { y + tall } else { y };
+    *anchor = Some(a);
     NSRect::new(NSPoint::new(now.origin.x, y), NSSize::new(now.size.width, tall))
 }
 
@@ -360,7 +404,9 @@ impl Ui {
     fn resize(&self, tall: f64) {
         let now = self.panel.frame();
         let screen = self.panel.screen().map_or(now, |s| s.visibleFrame());
-        let to = grown(now, tall + 2.0 * dial::MARGIN, screen);
+        let mut anchor = self.anchor.get();
+        let to = grown(now, tall + 2.0 * dial::MARGIN, screen, &mut anchor);
+        self.anchor.set(anchor);
         if to == now {
             return;
         }
@@ -553,8 +599,15 @@ fn build(mtm: MainThreadMarker, target: &Target, tx: Sender<Cmd>, press: Arc<Ato
         let f = s.visibleFrame();
         panel.setFrameOrigin(NSPoint::new(f.origin.x + (f.size.width - WIDTH) / 2.0 - dial::MARGIN, f.origin.y + 24.0 - dial::MARGIN));
     }
-    // Where it was last dragged to.
+    // Where it was last dragged to; always start at the compact height even if quit mid-sentence.
     panel.setFrameAutosaveName(ns_string!("glass bar"));
+    let base = HEIGHT + 2.0 * dial::MARGIN;
+    let saved = panel.frame();
+    if (saved.size.height - base).abs() > 0.5 {
+        let screen = panel.screen().map_or(saved, |s| s.visibleFrame());
+        let mut a = None;
+        panel.setFrame_display(grown(saved, base, screen, &mut a), false);
+    }
 
     let back = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, WIDTH, HEIGHT));
     let root = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, WIDTH + 2.0 * dial::MARGIN, HEIGHT + 2.0 * dial::MARGIN));
@@ -666,6 +719,7 @@ fn build(mtm: MainThreadMarker, target: &Target, tx: Sender<Cmd>, press: Arc<Ato
         resume: Cell::new(false),
         looking: Cell::new(false),
         turn: Cell::new(0),
+        anchor: Cell::new(None),
         _status: status,
     }
 }
@@ -719,6 +773,7 @@ fn main() {
     let (tx, rx) = channel();
     let press = Arc::new(AtomicU32::new(0));
     let target = Target::new(mtm);
+    app.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*target)));
     let built = build(mtm, &target, tx.clone(), press.clone(), voices, &set);
     TARGET.set(Some(target));
     UI.set(Some(built));
@@ -743,8 +798,26 @@ mod tests {
         let r = |y, h| NSRect::new(NSPoint::new(10.0, y), NSSize::new(500.0, h));
         let screen = r(0.0, 900.0);
         // Low on the screen its foot stays; high up its top does. Back again, it is where it was.
-        assert_eq!(grown(r(20.0, 88.0), 150.0, screen), r(20.0, 150.0));
-        assert_eq!(grown(r(800.0, 88.0), 150.0, screen), r(738.0, 150.0));
-        assert_eq!(grown(r(738.0, 150.0), 88.0, screen), r(800.0, 88.0));
+        let mut a = None;
+        assert_eq!(grown(r(20.0, 88.0), 150.0, screen, &mut a), r(20.0, 150.0));
+        let mut b = None;
+        let tall = grown(r(800.0, 88.0), 150.0, screen, &mut b);
+        assert_eq!(tall, r(738.0, 150.0));
+        assert_eq!(grown(tall, 88.0, screen, &mut b), r(800.0, 88.0));
+        // Near the middle, one tall sentence crossing the midpoint must not flip the anchor or drift.
+        let mut mid = None;
+        let g1 = grown(r(390.0, 88.0), 250.0, screen, &mut mid);
+        assert_eq!(g1, r(390.0, 250.0));
+        assert_eq!(grown(g1, 88.0, screen, &mut mid), r(390.0, 88.0));
+        // Mid-animation frames still keep the same anchor.
+        assert_eq!(grown(r(390.0, 160.0), 88.0, screen, &mut mid), r(390.0, 88.0));
+        // Dragging the bar to the upper half picks up a new top anchor.
+        assert_eq!(grown(r(750.0, 88.0), 150.0, screen, &mut mid), r(688.0, 150.0));
+        // On a short screen it clamps inside the screen and returns once short again.
+        let short = r(0.0, 300.0);
+        let mut sm = None;
+        let clamped = grown(r(100.0, 88.0), 250.0, short, &mut sm);
+        assert_eq!(clamped, r(50.0, 250.0));
+        assert_eq!(grown(clamped, 88.0, short, &mut sm), r(100.0, 88.0));
     }
 }

@@ -9,8 +9,11 @@ model=$hf/phonon-31m-en/resolve/92741c5b07d085ff840e26fea8ce43110b87852f
 voice=$hf/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36/voices
 # Keeps a file only if it is byte for byte the one expected.
 get() {
-  [ -s "$2" ] || curl -fL --proto '=https' --progress-bar "$1" -o "$2"
-  echo "$3  $2" | shasum -a 256 -c - >/dev/null 2>&1 || { rm -f "$2"; echo "Wrong contents, deleted: $2. Run this again." >&2; exit 1; }
+  if [ ! -s "$2" ]; then
+    curl -fL --proto '=https' --proto-redir '=https' --progress-bar "$1" -o "$2.tmp"
+    mv "$2.tmp" "$2"
+  fi
+  echo "$3  $2" | shasum -a 256 -c - >/dev/null 2>&1 || { rm -f "$2" "$2.tmp"; echo "Wrong contents, deleted: $2. Run this again." >&2; exit 1; }
 }
 
 mkdir -p "$data/model" "$data/voices"
@@ -36,7 +39,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Murmur</string>
 <key>CFBundleExecutable</key><string>murmur</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>CFBundleShortVersionString</key><string>0.3.2</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <!-- Stops the allocator hoarding freed blocks: a third less memory while reading, and almost none after. -->
@@ -49,11 +52,14 @@ PLIST
 # program could sign itself as Murmur.
 keys="$data/signing.keychain-db"
 item="Murmur signing"
+tmp=""
+trap 'rm -rf "${tmp:-}"; security lock-keychain "$keys" 2>/dev/null || true' EXIT
 if [ -f "$keys" ]; then
   pass=$(security find-generic-password -s "$item" -w)
 else
   pass=$(openssl rand -hex 24)
   tmp=$(mktemp -d)
+  chmod 700 "$tmp"
   cat > "$tmp/c.cnf" <<'CNF'
 [req]
 distinguished_name=dn
@@ -67,22 +73,36 @@ keyUsage=critical,digitalSignature
 extendedKeyUsage=critical,codeSigning
 CNF
   /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config "$tmp/c.cnf" -keyout "$tmp/k.pem" -out "$tmp/c.pem" 2>/dev/null
-  /usr/bin/openssl pkcs12 -export -inkey "$tmp/k.pem" -in "$tmp/c.pem" -out "$tmp/c.p12" -passout "pass:$pass"
-  security create-keychain -p "$pass" "$keys"
-  security import "$tmp/c.p12" -k "$keys" -P "$pass" -T /usr/bin/codesign >/dev/null
-  security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keys" >/dev/null
+  printf '%s\n' "$pass" | /usr/bin/openssl pkcs12 -export -inkey "$tmp/k.pem" -in "$tmp/c.pem" -out "$tmp/c.p12" -passout stdin
+  # Passwords go over stdin so they never appear in process arguments.
+  security -i >/dev/null <<EOF
+create-keychain -p "$pass" "$keys"
+import "$tmp/c.p12" -k "$keys" -P "$pass" -T /usr/bin/codesign
+set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keys"
+set-keychain-settings -t 60 -l "$keys"
+add-generic-password -U -a murmur -s "$item" -w "$pass" -T ""
+EOF
   rm -rf "$tmp"
-  security add-generic-password -U -a murmur -s "$item" -w "$pass" -T ""
+  tmp=""
 fi
 chmod 600 "$keys"
-trap 'security lock-keychain "$keys"' EXIT
-security unlock-keychain -p "$pass" "$keys"
+security -i >/dev/null <<EOF
+unlock-keychain -p "$pass" "$keys"
+EOF
 id=$(security find-identity -p codesigning "$keys" | awk '/Murmur Local Signing/ {print $2; exit}')
 # The hardened runtime keeps other programs from loading code into this one.
 codesign --force --options runtime --sign "$id" --keychain "$keys" "$app"
 codesign --verify --strict "$app"
 osascript -e 'quit app id "local.murmur"' 2>/dev/null || true
-mkdir -p "$HOME/Applications/Murmur.app"
-rsync -a --delete "$app/" "$HOME/Applications/Murmur.app/"
-rm -rf "$app"
-echo "Installed $HOME/Applications/Murmur.app"
+mkdir -p "$HOME/Applications"
+dest="$HOME/Applications/Murmur.app"
+old="$HOME/Applications/Murmur.app.old"
+rm -rf "$old"
+[ -d "$dest" ] && mv "$dest" "$old"
+if mv "$app" "$dest"; then
+  rm -rf "$old"
+else
+  [ -d "$old" ] && mv "$old" "$dest"
+  exit 1
+fi
+echo "Installed $dest"
