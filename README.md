@@ -20,7 +20,7 @@ Requires macOS 14+ (Apple Silicon recommended) and a Rust toolchain.
 
 ```sh
 git clone https://github.com/Atharva2099/murmur.git
-cd murmur
+cd murmur/murmur
 ./install.sh
 ```
 

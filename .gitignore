@@ -1,4 +1,5 @@
-/target
-/voice-tests
-/dist
+target/
+/murmur/voice-tests
+/murmur/dist
+/reader/samples
 /.claude_session
