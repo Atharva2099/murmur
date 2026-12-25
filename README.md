@@ -26,6 +26,28 @@ cd murmur/murmur
 
 Using a coding agent? Point it at [`skills/murmur/SKILL.md`](skills/murmur/SKILL.md) to handle building, installing, permissions, and troubleshooting.
 
+## Murmur Reader
+
+A companion app in [`reader/`](reader/): it opens a PDF or a web article and reads it aloud on the Mac, marking the sentence being spoken. It uses Murmur's voice, so install Murmur first.
+
+```sh
+cd murmur/reader
+./install.sh
+```
+
+This puts Murmur Reader in `~/Applications`, quitting any copy that is running.
+
+Keys, with a document open:
+
+- Space plays or pauses. Left and Right step a sentence back or on. Esc stops. [ and ] change the speed.
+- Option-Up and Option-Down go to the previous or next section.
+- Cmd-O opens a file, Cmd-Shift-N adds an article from a link, Cmd-Shift-H goes to the library.
+- Cmd-+, Cmd-- and Cmd-0 change the size.
+
+Media keys and AirPods work while something is being read or is paused: play and pause, and next or previous sentence (a double or triple squeeze). Before anything has been played, and after Esc, at the end, on the library page or with no document, they are left to your other apps. Now Playing shows only "Murmur Reader", never what you are reading. If the headphones disconnect, or the Mac goes to sleep, reading pauses.
+
+The library (copies of your files, saved articles and your places in them) is in `~/Library/Application Support/Murmur Reader`.
+
 ---
 
 Made with Gemini 4 Neon and Claude Opus 5.6.

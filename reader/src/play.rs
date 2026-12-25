@@ -61,11 +61,16 @@ pub enum Cmd {
     Lines { generation: u64, lines: Vec<Line>, beyond: usize, complete: bool },
     /// Go to a sentence, and read from there if `play`. `why` is for the test log.
     Seek { generation: u64, seq: u64, at: Pos, play: bool, why: &'static str },
+    /// Stop speaking and keep the place. Unlike `Toggle`, it never starts anything.
+    Pause { seq: u64 },
     Toggle { seq: u64 },
     Step { seq: u64, forward: bool },
     Stop { seq: u64 },
     /// Nothing changes; the window wants to hear how things are.
     Sync { seq: u64 },
+    /// The output device went, or the Mac is going to sleep: the queue made for it is dropped,
+    /// and reading on starts the sentence afresh on whatever is there then.
+    Lost { seq: u64 },
     /// The document is gone.
     Close { generation: u64 },
     Speed(f32),
@@ -338,6 +343,14 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
                     self.go_to(at, play, why);
                 }
             }
+            Cmd::Pause { seq } => {
+                self.seq = seq;
+                if self.sought.is_some() {
+                    self.playing = false;
+                } else if self.playing {
+                    self.pause();
+                }
+            }
             Cmd::Toggle { seq } => {
                 self.seq = seq;
                 match self.cur {
@@ -371,6 +384,13 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
                 if let Some((lines, beyond)) = self.spare.take() {
                     (self.lines, self.beyond) = (lines, beyond);
                 }
+            }
+            Cmd::Lost { seq } => {
+                self.seq = seq;
+                if self.playing {
+                    self.pause();
+                }
+                self.hush();
             }
             Cmd::Sync { seq } => {
                 self.seq = seq;
@@ -775,6 +795,21 @@ mod tests {
     }
 
     #[test]
+    fn after_the_device_goes_reading_waits_and_goes_on_from_the_sentence_on_a_new_one() {
+        let mut t = T::new(lines(0..5), true);
+        t.seek(2, true);
+        t.fill();
+        t.seq += 1;
+        t.e.handle(Cmd::Lost { seq: t.seq });
+        assert_eq!((t.status().playing, t.at(), t.s.borrow().queue.len()), (false, Some(pos(2)), 0));
+        t.fill();
+        assert!(!t.s.borrow().started);
+        t.toggle();
+        t.fill();
+        assert_eq!((t.status().playing, t.at(), t.s.borrow().started, t.s.borrow().outputs), (true, Some(pos(2)), true, 2));
+    }
+
+    #[test]
     fn back_returns_to_the_start_first_when_well_into_a_sentence() {
         let mut t = T::new(lines(0..5), true);
         t.seek(2, true);
@@ -1121,6 +1156,34 @@ mod tests {
         t.toggle();
         t.fill();
         assert!(t.status().playing && t.s.borrow().started);
+    }
+
+    #[test]
+    fn a_pause_never_starts_anything() {
+        fn pause(t: &mut T) {
+            t.seq += 1;
+            t.e.handle(Cmd::Pause { seq: t.seq });
+            t.fill();
+        }
+        // Stopped by a failure, the window still thinking it is speaking.
+        let mut t = T::new(lines(0..3), true);
+        t.s.borrow_mut().fail_load = true;
+        t.seek(0, true);
+        t.fill();
+        pause(&mut t);
+        assert!(!t.status().playing && !t.s.borrow().started);
+        // At the end.
+        let mut t = T::new(lines(0..3), true);
+        t.seek(0, true);
+        t.fill();
+        t.e.finish();
+        pause(&mut t);
+        assert!(!t.status().playing && t.status().done);
+        // And it does pause.
+        t.seek(1, true);
+        t.fill();
+        pause(&mut t);
+        assert!(!t.status().playing);
     }
 
     #[test]

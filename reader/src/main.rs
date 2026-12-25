@@ -14,6 +14,7 @@ mod glider;
 mod home;
 mod layout;
 mod library;
+mod media;
 mod pdf;
 mod play;
 mod reader;

@@ -30,7 +30,7 @@ Each folder is its own Cargo package with its own lockfile. **Do not add a Cargo
 - **Signing:** ad-hoc with the hardened runtime. Murmur's keychain and certificate setup exists to preserve its Accessibility approval, which this app does not need.
 - **Shared code:** copy it for now. Consider a shared crate beside the two folders only after milestone 3, if both apps are in regular use.
 
-**Running both apps:** the reader claims the media keys only while it is playing or paused, and releases them on stop. In v1 the apps do not know about each other, so both can speak at once if you start both. Fixing that properly needs a small change in Murmur, so it is a later, separate decision.
+**Running both apps:** the reader claims the media keys only while it is playing or paused, and releases them on stop. It takes them only once something has really been heard, and gives them back at the end, on Esc, on the library page and on quitting. Now Playing says only "Murmur Reader". Test runs never claim them. In v1 the apps do not know about each other, so both can speak at once if you start both. Fixing that properly needs a small change in Murmur, so it is a later, separate decision.
 
 ## 2. What is reused
 
@@ -53,6 +53,7 @@ Keep these behaviours in the new loop: 8 seconds of speech made ahead (scaled by
 reader/src/
 ├── main.rs      app, window, menu, shortcuts, media keys
 ├── ui.rs        reading window
+├── media.rs     media keys, AirPods, Now Playing, and noticing lost headphones
 ├── bar.rs       playback bar, and its looks
 ├── home.rs      milestone 3: home page and book menu, and their looks
 ├── reader.rs    playback loop: play, pause, next, back, jump, unload

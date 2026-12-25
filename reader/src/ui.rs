@@ -13,6 +13,7 @@ use crate::glider::{self, Glider};
 use crate::home::{self, Corner, Home, TitleBar};
 use crate::layout::{self, Page, Rect};
 use crate::library::{self, Failure, Library, Saved};
+use crate::media;
 use crate::pdf::{self, Capture, Document};
 use crate::play::{self, Cmd, Engine};
 use crate::reader::{self, Book, Pos, Reader};
@@ -362,6 +363,8 @@ struct State {
     names: Rc<Vec<glider::Item>>,
     sectioned: bool,
     going: Option<Going>,
+    /// Has been read aloud since it was opened, and not stopped or finished since.
+    played: bool,
     /// The section last gone to and where that put the mark: two sections can share a place.
     picked: Option<(usize, Pos)>,
     /// A section with no text of its own is on show, its mark further on: that mark, and the
@@ -444,6 +447,10 @@ struct Ui {
     /// The article being fetched, the links waiting with their tickets, and what to say of it.
     fetch: RefCell<Option<(String, u64, bool, fetch::Fetch)>>,
     links: RefCell<VecDeque<(article::Link, u64, bool)>>,
+    /// What the system was last told is going on, and which output is in use.
+    media: Cell<media::Playback>,
+    outputs: RefCell<media::Outputs>,
+    quitting: Cell<bool>,
     /// The article about to be shown again that was being read aloud.
     replay: RefCell<Option<String>>,
     fetching: RefCell<Option<String>>,
@@ -882,6 +889,31 @@ define_class!(
                 u.follow_section();
             }
         }
+        // The media keys, AirPods and Control Center: see `media::claim`.
+        #[unsafe(method(mediaToggle:))]
+        fn media_toggle(&self, _event: &AnyObject) -> isize {
+            media_command(media::Command::Toggle)
+        }
+        #[unsafe(method(mediaPlay:))]
+        fn media_play(&self, _event: &AnyObject) -> isize {
+            media_command(media::Command::Play)
+        }
+        #[unsafe(method(mediaPause:))]
+        fn media_pause(&self, _event: &AnyObject) -> isize {
+            media_command(media::Command::Pause)
+        }
+        #[unsafe(method(mediaNext:))]
+        fn media_next(&self, _event: &AnyObject) -> isize {
+            media_command(media::Command::Next)
+        }
+        #[unsafe(method(mediaBack:))]
+        fn media_back(&self, _event: &AnyObject) -> isize {
+            media_command(media::Command::Previous)
+        }
+        #[unsafe(method(slept:))]
+        fn slept(&self, _note: &NSNotification) {
+            ui().inspect(|u| u.interrupted("sleep"));
+        }
         #[unsafe(method(script))]
         fn script(&self) {
             if let Some(u) = ui() {
@@ -906,7 +938,11 @@ define_class!(
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn terminating(&self, _note: &NSNotification) {
-            ui().inspect(|u| u.save());
+            ui().inspect(|u| {
+                u.save();
+                u.quitting.set(true);
+                u.sync_media();
+            });
         }
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _app: &NSApplication, visible: bool) -> bool {
@@ -1078,7 +1114,7 @@ impl Ui {
 
     /// Takes a file into the library and opens it from there.
     fn open(&self, path: &Path) {
-        self.replay.take();
+        self.drop_replay();
         self.front();
         if is_article(path) {
             // One of the library's own is opened as its entry.
@@ -1175,11 +1211,14 @@ impl Ui {
         // Whatever else was on its way to being opened is not wanted now.
         self.ticket.set(self.ticket.get() + 1);
         if !replays(self.replay.borrow().as_deref(), Some(id)) {
-            self.replay.take();
+            self.drop_replay();
         }
-        let Some(book) = library.book(id) else { return self.refresh() };
+        let Some(book) = library.book(id) else {
+            self.drop_replay();
+            return self.refresh();
+        };
         if book.missing {
-            self.replay.take();
+            self.drop_replay();
             self.refresh();
             return self.complain(&format!("{}: {}", book.shown_title(), home::style::MISSING));
         }
@@ -1332,7 +1371,9 @@ impl Ui {
             }
             return self.refresh();
         }
+        // Noted before anything is taken down, so that the media keys are kept over the gap.
         let playing = self.intent.get().playing;
+        *self.replay.borrow_mut() = playing.then(|| id.to_string());
         self.quiet();
         self.forget();
         // After `forget`, which would have noted the old copy's place over the carried one.
@@ -1340,7 +1381,6 @@ impl Ui {
             let progress = library.book(id).map_or(0.0, |b| b.progress);
             let _ = library.set_position(id, &place, progress);
         }
-        *self.replay.borrow_mut() = playing.then(|| id.to_string());
         self.open_book(id);
     }
 
@@ -1508,7 +1548,7 @@ impl Ui {
             return;
         }
         let Some(loaded) = loaded else {
-            self.replay.take();
+            self.drop_replay();
             let e = "This article could not be read: its files may be damaged or gone.";
             self.log(e);
             return if self.at_home.get() { self.complain(e) } else { self.alert(e) };
@@ -1526,6 +1566,7 @@ impl Ui {
                 u.web_event(generation, e);
             }
         }) else {
+            self.drop_replay();
             return;
         };
         let text = Book::new(loaded.out, 1..2);
@@ -1777,6 +1818,10 @@ impl Ui {
 
     fn go_home(&self) {
         self.replay.take();
+        // Once everything below is done, however it leaves.
+        on_main(|| {
+            ui().inspect(|u| u.sync_media());
+        });
         self.quiet();
         // An article's page has a process of its own, which ends with it.
         if self.article().is_some() {
@@ -2588,8 +2633,114 @@ impl Ui {
         self.update_bar();
     }
 
+    /// Stops speaking, or going to speak, whatever is on the way, and keeps the place.
+    fn halt(&self) {
+        self.replay.take();
+        let pending = {
+            let mut s = self.state.borrow_mut();
+            s.wish_plays = false;
+            if let Some(g) = &mut s.going {
+                g.play = false;
+            }
+            if let Some(r) = &mut s.restoring {
+                r.plays = false;
+            }
+            s.pending.take()
+        };
+        if let Some(at) = pending {
+            // A clicked sentence still waiting to be read: only gone to.
+            unsafe { NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(begin), None) };
+            self.seek(at, false, "halted");
+        } else if self.intent.get().playing {
+            self.expect(reader::Intent::toggle);
+            self.send(Cmd::Pause { seq: self.next_seq() });
+        }
+        self.update_bar();
+        self.save();
+    }
+
+    /// The headphones went, or the Mac is going to sleep: nothing goes on by itself.
+    fn interrupted(&self, why: &str) {
+        self.log(&format!("interrupted: {why}"));
+        let open = self.state.borrow().reader.is_some() || self.replay.borrow().is_some();
+        if open {
+            self.halt();
+            self.send(Cmd::Lost { seq: self.next_seq() });
+        }
+    }
+
+    fn devices_changed(&self) {
+        let (default, devices) = media::outputs();
+        let lost = self.outputs.borrow_mut().lost(default, &devices, Instant::now());
+        if lost {
+            self.interrupted("the output device went");
+        }
+    }
+
+    /// Whether it is speaking, or on the way to.
+    fn busy(&self, s: &State) -> bool {
+        let wished = s.reader.as_ref().is_some_and(|r| media::wished(s.wish_plays, r.wish.is_some(), r.full()));
+        self.intent.get().playing || s.pending.is_some() || wished || s.going.as_ref().is_some_and(|g| g.play) || s.restoring.as_ref().is_some_and(|r| r.plays)
+    }
+
+    /// What the media keys are decided from.
+    fn facts(&self, s: &State) -> media::Facts {
+        media::Facts { home: self.at_home.get(), open: s.reader.is_some(), busy: self.busy(s), played: s.played, replaying: self.replay.borrow().is_some() }
+    }
+
+    /// A document that was to be read on once opened again is not going to be.
+    fn drop_replay(&self) {
+        if self.replay.take().is_some() {
+            self.sync_media();
+        }
+    }
+
+    /// Takes the media keys, or gives them back, when what there is to say has changed. A test run
+    /// never does: it would take them from whatever music is playing.
+    fn sync_media(&self) {
+        let now = {
+            let mut s = self.state.borrow_mut();
+            {
+                let st = self.status.borrow();
+                s.played = media::played(s.played, st.playing, st.preparing, st.done);
+            }
+            let facts = self.facts(&s);
+            if self.quitting.get() { media::Playback::Off } else { media::playback(facts) }
+        };
+        let was = self.media.replace(now);
+        if was == now {
+        } else if self.shot.is_some() {
+            self.log(&format!("media: {now:?} (a test run: the system is not told)"));
+        } else {
+            media::claim(&self.target, was, now);
+        }
+    }
+
+    /// A media key, a squeeze of an AirPod or a button in Control Center.
+    fn media_command(&self, c: media::Command) -> isize {
+        let facts = self.facts(&self.state.borrow());
+        let act = match media::route(c, facts.there(), facts.on_the_way()) {
+            Ok(act) => act,
+            Err(answer) => return answer,
+        };
+        match act {
+            media::Act::Toggle => self.toggle(),
+            media::Act::Halt => self.halt(),
+            media::Act::Step(forward) => self.arrow(forward),
+            media::Act::Nothing => {}
+        }
+        self.sync_media();
+        media::SUCCESS
+    }
+
     /// Space, and the play button.
     fn toggle(&self) {
+        self.toggle_reading();
+        // Some of its ways out change nothing on the bar.
+        self.sync_media();
+    }
+
+    fn toggle_reading(&self) {
         if self.state.borrow().reader.is_none() {
             return;
         }
@@ -2702,7 +2853,7 @@ impl Ui {
         self.send(Cmd::Stop { seq: self.next_seq() });
         {
             let mut s = self.state.borrow_mut();
-            (s.away, s.note, s.need) = (false, None, None);
+            (s.away, s.note, s.need, s.played, s.wish_plays) = (false, None, None, false, false);
             if let Some(r) = &mut s.restoring {
                 r.cancel();
             }
@@ -2848,6 +2999,7 @@ impl Ui {
         let size = self.window.contentView().map_or(NSSize::ZERO, |v| v.bounds().size);
         let button = if state.shown && state.away { bar::style::LIFT + bar::style::FOLLOW.1 } else { 0.0 };
         self.bar.show(state, size.width);
+        self.sync_media();
         // The glider keeps clear of the bar.
         let names = if self.at_home.get() { Rc::default() } else { self.state.borrow().names.clone() };
         let covered = if self.at_home.get() { 0.0 } else { self.bar.covers() };
@@ -3699,6 +3851,23 @@ impl Ui {
             'L' => self.glider.leave(),
             'T' => self.toggle_clicks(),
             'I' => self.log(&self.glider.describe()),
+            '%' => match arg {
+                "lost" => self.interrupted("the output device went"),
+                "sleep" => self.interrupted("sleep"),
+                _ => {
+                    use media::Command::*;
+                    let c = match arg {
+                        "play" => Play,
+                        "pause" | "stop" => Pause,
+                        "next" => Next,
+                        "prev" => Previous,
+                        _ => Toggle,
+                    };
+                    let answer = self.media_command(c);
+                    let now = self.media.get();
+                    self.log(&format!("media command {arg}: {answer}; {now:?}, playing {}", self.intent.get().playing));
+                }
+            },
             'Z' => {
                 if let Some((w, h)) = arg.split_once('x') {
                     self.window.setContentSize(NSSize::new(w.parse().unwrap_or(900.0), h.parse().unwrap_or(1000.0)));
@@ -4204,7 +4373,7 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     let covers = library.clone().map(cover_thread);
     let jobs = library.clone().zip(covers.clone()).map(|(l, c)| import_thread(l, c));
     Rc::new(Ui {
-        size: Cell::new(Some(defaults.doubleForKey(ns_string!("articleSize"))).filter(|s| SIZES.contains(s)).unwrap_or(SIZE)), was_open: RefCell::default(), fetch: RefCell::default(), links: RefCell::default(), replay: RefCell::default(), fetching: RefCell::default(),
+        size: Cell::new(Some(defaults.doubleForKey(ns_string!("articleSize"))).filter(|s| SIZES.contains(s)).unwrap_or(SIZE)), was_open: RefCell::default(), fetch: RefCell::default(), links: RefCell::default(), replay: RefCell::default(), media: Cell::default(), outputs: RefCell::new(media::Outputs::new(media::outputs().0)), quitting: Cell::new(false), fetching: RefCell::default(),
         editor, library, jobs, covers, home, titlebar, corner, full: Cell::new(false), at_home: Cell::new(true), books: RefCell::default(), waiting: Cell::new(0), round: Cell::new(0),
         ticket: Cell::new(0), adding: RefCell::default(), error: RefCell::default(), tried: RefCell::default(), written: RefCell::default(),
         written_at: Cell::new(None), write_due: Cell::new(false), scripted: Cell::new(false),
@@ -4213,6 +4382,47 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
         ran: Cell::new(None), asked: Cell::new(None),
         keyed: Cell::new(0.0), state: RefCell::default(),
     })
+}
+
+/// A plain "quit" from outside (the installer's, when the app does not answer it) quits as Command-Q
+/// does, so that the place is kept.
+fn quit_on_term() {
+    unsafe extern "C" {
+        static _dispatch_source_type_signal: c_void;
+        fn dispatch_source_create(kind: *const c_void, handle: usize, mask: usize, queue: *const c_void) -> *mut c_void;
+        fn dispatch_source_set_event_handler_f(source: *mut c_void, handler: extern "C" fn(*mut c_void));
+        fn dispatch_resume(source: *mut c_void);
+        fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGTERM: i32 = 15;
+    // The signal itself does nothing (which, unlike ignoring it, children do not inherit): it is
+    // seen by the source below, on the main thread.
+    extern "C" fn nothing(_: i32) {}
+    extern "C" fn quit(_: *mut c_void) {
+        if let Some(u) = ui() {
+            u.save();
+            NSApplication::sharedApplication(u.window.mtm()).terminate(None);
+        }
+    }
+    unsafe {
+        signal(SIGTERM, nothing);
+        let source = dispatch_source_create(&raw const _dispatch_source_type_signal, SIGTERM as usize, 0, &raw const _dispatch_main_q);
+        if !source.is_null() {
+            dispatch_source_set_event_handler_f(source, quit);
+            dispatch_resume(source);
+        }
+    }
+}
+
+/// A command from the system, which comes on the main thread.
+fn media_command(c: media::Command) -> isize {
+    if MainThreadMarker::new().is_none() {
+        on_main(move || {
+            media_command(c);
+        });
+        return media::SUCCESS;
+    }
+    ui().map_or(media::NOTHING_TO_ACT_ON, |u| u.media_command(c))
 }
 
 /// When the app was started, for timing.
@@ -4242,6 +4452,7 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
         app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).as_deref());
     }
     app.setDelegate(Some(ProtocolObject::from_ref(&*u.target)));
+    quit_on_term();
     menus(mtm, &app, &u.target);
     UI.with(|c| {
         let _ = c.set(u.clone());
@@ -4257,6 +4468,14 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
         u.front();
     } else {
         u.window.makeKeyAndOrderFront(None);
+        // Only for the app itself: a test run has nothing to do with the Mac's sleep or devices.
+        let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+        unsafe { workspace.addObserver_selector_name_object(&u.target, sel!(slept:), Some(NSWorkspaceWillSleepNotification), None) };
+        media::watch(|| {
+            on_main(|| {
+                ui().inspect(|u| u.devices_changed());
+            });
+        });
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
     }
