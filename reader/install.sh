@@ -4,6 +4,15 @@ set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.cargo/bin:$PATH"
 
+# Cargo never deletes what it built before a setting changed. A clean build and its tests are about
+# 800 MB; well past that the rest is old copies, and starting afresh takes a couple of minutes. The
+# app itself is beside this folder and stays.
+limit=1200 # MB
+size=$(du -sm target/release 2>/dev/null | cut -f1)
+if [ "${size:-0}" -gt "$limit" ]; then
+  echo "Clearing ${size} MB of old build files"
+  cargo clean --release
+fi
 cargo build --release --locked
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 # Made and signed here, so the installed copy is only replaced by one that works. The bundle holds

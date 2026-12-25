@@ -3,10 +3,12 @@
 //! tested on invented pages and the playback loop can use it as it is.
 
 use crate::layout::{Anchor, Kind, Output, Page, Rect, Sentence};
+use crate::library::Saved;
 use crate::play::Line;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Pages copied and laid out around the one being looked at, before the whole book is ready.
 const BEHIND: usize = 6;
@@ -24,7 +26,8 @@ pub struct Pos {
 
 /// The sentences of some or all of a document, in reading order.
 pub struct Book {
-    pub sentences: Vec<Sentence>,
+    /// Shared, so that the sections can be worked out after the book has been handed over.
+    pub sentences: Arc<Vec<Sentence>>,
     /// Pages too long to be read in full.
     cut: Vec<usize>,
     /// The sentences with an anchor on each page, in order.
@@ -44,7 +47,7 @@ impl Book {
                 }
             }
         }
-        Book { sentences: out.sentences, cut: out.cut.iter().map(|c| c.0).collect(), on_page, covered }
+        Book { sentences: Arc::new(out.sentences), cut: out.cut.iter().map(|c| c.0).collect(), on_page, covered }
     }
 
     /// What the window should say about a document it cannot read all of.
@@ -279,6 +282,11 @@ impl<T> Clicks<T> {
         }
     }
 
+    /// A press somewhere else, or a move made some other way: there is nothing to put back.
+    pub fn forget(&mut self) {
+        self.undo = None;
+    }
+
     /// The first press's release changed something.
     pub fn changed(&mut self, before: T) {
         self.undo = Some(before);
@@ -393,6 +401,45 @@ pub fn preset(speed: f32, faster: bool) -> f32 {
 pub enum Wish {
     Click { page: usize, x: f64, y: f64 },
     Step { forward: bool },
+}
+
+/// A saved place waiting for its page to be laid out, and what has been asked of it meanwhile.
+/// Only a newly marked sentence takes its place: Esc, a click on nothing and arrows leave it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Restoring {
+    pub saved: Saved,
+    /// Read from it when it is there.
+    pub plays: bool,
+    /// Arrows pressed, to be taken from it in turn: true is forward.
+    pub steps: Vec<bool>,
+}
+
+impl Restoring {
+    pub fn new(saved: Saved) -> Restoring {
+        Restoring { saved, plays: false, steps: vec![] }
+    }
+    pub fn space(&mut self) {
+        self.plays = !self.plays;
+    }
+    pub fn arrow(&mut self, forward: bool) {
+        self.steps.push(forward);
+    }
+    /// Esc, or leaving the book: nothing asked for is wanted now, but the place is.
+    pub fn cancel(&mut self) {
+        (self.plays, self.steps) = (false, vec![]);
+    }
+}
+
+/// What may be written as the place. `marked` is the marked sentence, `had_mark` that something
+/// has been marked since opening, `moved` that the user has scrolled since. A page alone is only
+/// written for someone who has gone elsewhere and marked nothing.
+pub fn place_to_keep(pending: bool, marked: Option<Saved>, had_mark: bool, moved: bool, page: impl FnOnce() -> usize) -> Option<Saved> {
+    match marked {
+        _ if pending => None,
+        Some(m) => Some(m),
+        None if had_mark || !moved => None,
+        None => Some(Saved { page: page(), at: 0, snippet: String::new() }),
+    }
 }
 
 /// The marked sentence: where it starts, and what to tint.
@@ -536,6 +583,40 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_place_keeps_through_keys_before_it_is_ready() {
+        let saved = Saved { page: 4, at: 9, snippet: "words".into() };
+        let mut r = Restoring::new(saved.clone());
+        r.space();
+        r.arrow(true);
+        r.arrow(false);
+        assert_eq!((r.plays, &r.steps[..]), (true, &[true, false][..]));
+        r.cancel();
+        assert_eq!(r, Restoring::new(saved));
+    }
+
+    #[test]
+    fn a_press_elsewhere_leaves_nothing_to_put_back() {
+        let mut c: Clicks<u8> = Clicks::default();
+        assert_eq!(c.press(1, 1.0), Press::First);
+        c.changed(7);
+        c.forget();
+        assert_eq!(c.press(2, 2.0), Press::Later(None));
+    }
+
+    #[test]
+    fn a_page_alone_is_written_only_for_one_who_has_moved() {
+        let marked = Saved { page: 2, at: 5, snippet: "a".into() };
+        let page = || 7;
+        assert_eq!(place_to_keep(true, Some(marked.clone()), true, true, page), None);
+        assert_eq!(place_to_keep(false, Some(marked.clone()), false, false, page), Some(marked));
+        // Read, then cleared: what was saved stays.
+        assert_eq!(place_to_keep(false, None, true, true, page), None);
+        // Opened and closed without touching it.
+        assert_eq!(place_to_keep(false, None, false, false, page), None);
+        assert_eq!(place_to_keep(false, None, false, true, page), Some(Saved { page: 7, at: 0, snippet: String::new() }));
+    }
 
     /// A page from lines of (x, top, text): each letter 5 wide, lines 10 tall.
     fn page(number: usize, lines: &[(f64, f64, &str)]) -> Page {

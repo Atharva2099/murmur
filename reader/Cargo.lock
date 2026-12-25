@@ -531,6 +531,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-pdf-kit",
  "ptts",
+ "serde_json",
 ]
 
 [[package]]

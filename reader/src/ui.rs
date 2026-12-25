@@ -6,10 +6,15 @@
 
 use crate::audio::{self, Player};
 use crate::bar::{self, Bar};
+use crate::cover;
+use crate::glider::{self, Glider};
+use crate::home::{self, Home, TitleBar};
 use crate::layout::{self, Page, Rect};
+use crate::library::{self, Failure, Library, Saved};
 use crate::pdf::{self, Capture, Document};
 use crate::play::{self, Cmd, Engine};
 use crate::reader::{self, Book, Pos, Reader};
+use crate::sections::{self, Section};
 use crate::voice::{self, Voice};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
@@ -18,10 +23,11 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_pdf_kit::*;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -33,6 +39,12 @@ const GAP: f64 = 0.004;
 const HOLD: f64 = 0.25;
 /// A pointer that moved further than this was dragging, not clicking.
 const STILL: f64 = 4.0;
+/// The least time between two saves of the place, while it moves.
+const SAVE: Duration = Duration::from_secs(5);
+/// An import taking longer than this says that it is going on.
+const SLOW: f64 = 0.3;
+/// The least time between two workings out of the section on screen, while scrolling.
+const SECTION: Duration = Duration::from_millis(150);
 
 // ---- Main thread ----
 
@@ -130,6 +142,98 @@ fn voice_thread(volume: f32, speed: f32, voice: String) -> Sender<Cmd> {
     tx
 }
 
+// ---- The library thread ----
+
+/// A file to take in, to be opened if this is still the latest thing asked for.
+type Incoming = (PathBuf, Option<u64>);
+/// A book whose cover is not there: its id and extension.
+type Uncovered = (String, String);
+
+/// This program, to run again as the child that looks at files.
+fn myself() -> PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}
+
+/// Copies, hashes and lists a file. Returns the book's id.
+pub fn import(library: &Library, path: &Path) -> Result<String, Failure> {
+    let staged = library.stage(path)?;
+    let info = match cover::look(&myself(), &staged.path) {
+        cover::Looked::Found(i) => i,
+        cover::Looked::Broken => return Err(Failure::Refused(format!("{} is damaged and cannot be opened", staged.name))),
+        // Too slow to say: taken in under its file's name.
+        cover::Looked::Unknown => cover::Info { pages: 0, title: None, locked: false },
+    };
+    let title = library::title(info.title.as_deref(), &staged.name);
+    let id = staged.id.clone();
+    library.commit(staged, &title, info.pages)?;
+    Ok(id)
+}
+
+/// Draws a book's cover if it has none and has tries left, filling in what is not known
+/// about it. True if drawn.
+pub fn make_cover(library: &Library, id: &str, extension: &str) -> bool {
+    let (file, out) = (library.file(id, extension), library.cover(id));
+    // Written down first: a cover that hangs or crashes is not tried at every start.
+    if out.exists() || !library.try_cover(id, extension) {
+        return false;
+    }
+    let exe = myself();
+    if let Some(book) = library.book(id).filter(|b| b.pages == 0 || b.title.is_empty()) {
+        if let cover::Looked::Found(info) = cover::look(&exe, &file) {
+            // A recovered entry: the title is the PDF's own, or none.
+            let title = info.title.as_deref().map(|t| library::title(Some(t), &book.name)).unwrap_or_default();
+            let _ = library.set_info(id, &title, info.pages);
+        }
+    }
+    let drawn = cover::draw(&exe, &file, &out);
+    if drawn {
+        library.covered(id);
+    }
+    drawn
+}
+
+/// Covers have a thread of their own, so that no import ever waits for one.
+fn cover_thread(library: Library) -> Sender<Uncovered> {
+    let (tx, rx) = channel::<Uncovered>();
+    std::thread::spawn(move || {
+        // Asked for both when a book is taken in and when it is shown: one try each time the app runs.
+        let mut failed = std::collections::HashSet::new();
+        for (id, extension) in rx {
+            if failed.contains(&id) {
+                continue;
+            }
+            if make_cover(&library, &id, &extension) {
+                on_main(|| {
+                    if let Some(u) = ui() {
+                        u.refresh();
+                    }
+                });
+            } else if !library.cover(&id).exists() {
+                failed.insert(id);
+            }
+        }
+    });
+    tx
+}
+
+fn import_thread(library: Library, covers: Sender<Uncovered>) -> Sender<Incoming> {
+    let (tx, rx) = channel::<Incoming>();
+    std::thread::spawn(move || {
+        for (path, ticket) in rx {
+            let done = import(&library, &path);
+            if let Ok(id) = &done {
+                let _ = covers.send((id.clone(), "pdf".into()));
+            }
+            on_main(move || {
+                if let Some(u) = ui() {
+                    u.imported(&path, ticket, done);
+                }
+            });
+        }
+    });
+    tx
+}
+
 // ---- State ----
 
 /// What a hidden `shot` run does once the document is ready.
@@ -148,6 +252,17 @@ pub struct Shot {
     pub out: PathBuf,
     /// For the hidden `play` command.
     pub play: Option<Play>,
+    /// What to do on the home page, and whether to picture the book menu.
+    pub search: String,
+    pub focus: Option<usize>,
+    pub menu: bool,
+    /// Scroll and search the home page, and say how long it took.
+    pub exercise: bool,
+    /// Scroll the home page to its end before searching, and then size the window in turn.
+    pub bottom: bool,
+    pub resize: Vec<(f64, f64)>,
+    /// Focus the search field and drop these files on it.
+    pub drop: Vec<PathBuf>,
 }
 
 /// Plays, muted, from the sentence asked for, and does things at set times.
@@ -156,9 +271,32 @@ pub struct Play {
     pub speed: f32,
     /// Start as soon as the first pages can be clicked, not when the whole book is laid out.
     pub early: bool,
-    /// (seconds, what): a key as for `--keys`, `u` scroll away, `b` back to reading, `p` picture,
-    /// `c` click the next sentence, `d` double click it, `o` open the file again.
-    pub actions: Vec<(f64, char)>,
+    /// (seconds, what): for the glider, a capital and what it takes: `H0.5` pointer onto the ticks
+    /// that far down, `G0.8` glide on to there, `W+3` or `W-3` wheel notches, `R0.5` click the
+    /// ticks there, `V0.1-0.6` press, glide and release, `C0.5` click the list's row there, `U` and
+    /// `D` Option with Up and Down, `L` pointer away, `Z700x500` resize, `T` clicks on or off,
+    /// `I` say how things stand, `B0.5` double click the list's row there, `Sb`, `Sc`, `Se` and `Sm`
+    /// a trackpad scroll over the column beginning, going on, ending and coasting. Otherwise one letter: a key as for `--keys`, `u` scroll away, `b` back to reading, `p` picture,
+    /// `c` click the next sentence, `d` double click it, `o` open the file again, `h` go home,
+    /// `k` back to the book, `n` open the other file, `x` quit.
+    pub actions: Vec<(f64, String)>,
+    /// Do not choose a sentence: carry on from the saved place.
+    pub resume: bool,
+    pub other: Option<PathBuf>,
+}
+
+/// A section asked for whose page is not laid out yet.
+struct Going {
+    /// Its place in the list of sections: titles can be alike.
+    index: usize,
+    section: Section,
+    /// The line of the file's outline it came from, to be found by name once it can be.
+    entry: Option<usize>,
+    /// The page waited for.
+    want: usize,
+    play: bool,
+    /// Left and Right pressed on the way, to be done on arriving.
+    steps: Vec<bool>,
 }
 
 /// What was going on before a click: the mark, and whether it was being read.
@@ -201,16 +339,43 @@ struct State {
     /// The page number reading is waiting for.
     need: Option<usize>,
     note: Option<String>,
+    /// The book of the library that is open.
+    book: Option<String>,
+    /// A saved place waiting for its page to be laid out, and whether the user has scrolled since
+    /// the book was opened.
+    restoring: Option<reader::Restoring>,
+    scrolled: bool,
+    /// Something has been marked since the book was opened.
+    had_mark: bool,
+    /// The file's own outline, and the sections of the document with their names as the glider
+    /// shows them. Until the whole is laid out they are the outline's, at the top of their pages.
+    outline: Arc<OnceLock<Vec<sections::Entry>>>,
+    sections: Rc<Vec<Section>>,
+    names: Rc<Vec<glider::Item>>,
+    sectioned: bool,
+    going: Option<Going>,
+    /// The section last gone to and where that put the mark: two sections can share a place.
+    picked: Option<(usize, Pos)>,
+    /// A section with no text of its own is on show, its mark further on: that mark, and the
+    /// section, until the user scrolls or the reading moves.
+    held: Option<(Option<Pos>, usize)>,
+    /// The latest press was on the glider, and a further press of it is being swallowed.
+    on_glider: bool,
+    swallowed: bool,
 }
 
 struct Ui {
+    editor: Retained<NSTextView>,
     window: Retained<Window>,
     view: Retained<PDFView>,
-    empty: Retained<NSView>,
     notice: Retained<NSTextField>,
     target: Retained<Target>,
     shot: Option<Shot>,
     bar: Bar,
+    glider: Glider,
+    /// When the section on screen was last worked out, and whether it is due again.
+    sectioned_at: Cell<Option<Instant>>,
+    section_due: Cell<bool>,
     voice_tx: Sender<Cmd>,
     /// How the playback loop last said things were.
     status: RefCell<play::Status>,
@@ -223,9 +388,33 @@ struct Ui {
     /// When a `play` run began, and when playing was last asked for.
     ran: Cell<Option<Instant>>,
     asked: Cell<Option<Instant>>,
+    /// A test run's script has been set going.
+    scripted: Cell<bool>,
     /// When the window last became key, in the time events are stamped with.
     keyed: Cell<f64>,
     state: RefCell<State>,
+    library: Option<Library>,
+    jobs: Option<Sender<Incoming>>,
+    covers: Option<Sender<Uncovered>>,
+    home: Home,
+    titlebar: TitleBar,
+    at_home: Cell<bool>,
+    /// The books as last read from the library.
+    books: RefCell<Vec<home::Item>>,
+    /// Imports asked for and not yet done, and how many this round.
+    waiting: Cell<usize>,
+    round: Cell<usize>,
+    /// The latest thing asked to be opened.
+    ticket: Cell<u64>,
+    /// The line about an import in hand, and about what went wrong.
+    adding: RefCell<Option<String>>,
+    error: RefCell<Option<String>>,
+    /// Covers already asked for.
+    tried: RefCell<HashSet<String>>,
+    /// The place last written, when, and whether a later write is due.
+    written: RefCell<Option<(String, Saved, f64)>>,
+    written_at: Cell<Option<Instant>>,
+    write_due: Cell<bool>,
 }
 
 thread_local!(static UI: OnceCell<Rc<Ui>> = const { OnceCell::new() });
@@ -253,6 +442,14 @@ define_class!(
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
             let kind = event.r#type();
+            let button = [NSEventType::LeftMouseDown, NSEventType::LeftMouseDragged, NSEventType::LeftMouseUp].contains(&kind);
+            if button && ui().is_some_and(|u| u.swallow(event)) {
+                return;
+            }
+            // Whose a trackpad scroll is, is settled where it starts: the list may be gone by its end.
+            if kind == NSEventType::ScrollWheel && event.phase().intersects(NSEventPhase::MayBegin | NSEventPhase::Began) {
+                ui().filter(|u| !u.over_glider(event)).inspect(|u| u.glider.elsewhere());
+            }
             if kind == NSEventType::KeyDown {
                 if ui().is_some_and(|u| u.key(event)) {
                     return;
@@ -284,27 +481,95 @@ define_class!(
 
         #[unsafe(method(draggingEntered:))]
         fn entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if dropped(info).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
+            if dropped(info).is_empty() { NSDragOperation::None } else { NSDragOperation::Copy }
         }
 
         #[unsafe(method(performDragOperation:))]
         fn perform(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Bool {
-            let Some(path) = dropped(info) else { return Bool::NO };
-            // After the drag is over: an alert or password prompt would otherwise hold it open.
-            on_main(move || {
-                if let Some(u) = ui() {
-                    u.open(&path);
-                }
-            });
-            Bool::YES
+            Bool::new(take_drop(info))
         }
     }
 );
 
-fn dropped(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
-    let text = info.draggingPasteboard().stringForType(unsafe { NSPasteboardTypeFileURL })?;
-    let path = NSURL::URLWithString(&text)?.path()?.to_string();
-    path.to_ascii_lowercase().ends_with(".pdf").then(|| path.into())
+/// The books among what is being dragged. EPUBs are taken to say that they cannot be read yet.
+fn dropped(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
+    let Some(items) = info.draggingPasteboard().pasteboardItems() else { return vec![] };
+    let path = |item: Retained<NSPasteboardItem>| {
+        let text = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+        let path = NSURL::URLWithString(&text)?.path()?.to_string();
+        let low = path.to_ascii_lowercase();
+        (low.ends_with(".pdf") || low.ends_with(".epub")).then(|| PathBuf::from(path))
+    };
+    items.iter().filter_map(path).collect()
+}
+
+define_class!(
+    // SAFETY: NSTextView allows subclassing, and this has no Drop.
+    #[unsafe(super(NSTextView))]
+    #[thread_kind = MainThreadOnly]
+    /// What the window's text fields are typed into. A file dropped on it is a book for the
+    /// window, not a path to be typed; text is dropped and typed as ever.
+    struct FieldEditor;
+
+    impl FieldEditor {
+        #[unsafe(method(draggingEntered:))]
+        fn entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            if has_file(info) {
+                return if dropped(info).is_empty() { NSDragOperation::None } else { NSDragOperation::Copy };
+            }
+            unsafe { msg_send![super(self), draggingEntered: info] }
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            if has_file(info) {
+                return if dropped(info).is_empty() { NSDragOperation::None } else { NSDragOperation::Copy };
+            }
+            unsafe { msg_send![super(self), draggingUpdated: info] }
+        }
+
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Bool {
+            if has_file(info) {
+                return Bool::YES;
+            }
+            unsafe { msg_send![super(self), prepareForDragOperation: info] }
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Bool {
+            if has_file(info) {
+                return Bool::new(take_drop(info));
+            }
+            unsafe { msg_send![super(self), performDragOperation: info] }
+        }
+
+        #[unsafe(method(concludeDragOperation:))]
+        fn conclude(&self, info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            if !info.is_some_and(has_file) {
+                let _: () = unsafe { msg_send![super(self), concludeDragOperation: info] };
+            }
+        }
+    }
+);
+
+fn has_file(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    info.draggingPasteboard().pasteboardItems().is_some_and(|items| items.iter().any(|i| i.stringForType(unsafe { NSPasteboardTypeFileURL }).is_some()))
+}
+
+/// Opens or adds the books among what was dropped. False if there are none.
+fn take_drop(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    let paths = dropped(info);
+    if paths.is_empty() {
+        return false;
+    }
+    // After the drag is over: an alert or password prompt would otherwise hold it open.
+    on_main(move || {
+        if let Some(u) = ui() {
+            u.open_many(&paths);
+        }
+    });
+    true
 }
 
 define_class!(
@@ -343,6 +608,43 @@ define_class!(
             if let Some(u) = ui() {
                 u.choose();
             }
+        }
+        #[unsafe(method(goHome:))]
+        fn go_home(&self, _sender: Option<&AnyObject>) {
+            ui().inspect(|u| u.go_home());
+        }
+        #[unsafe(method(bookMenu:))]
+        fn book_menu(&self, _sender: Option<&AnyObject>) {
+            ui().inspect(|u| u.book_menu());
+        }
+        #[unsafe(method(pickBook:))]
+        fn pick_book(&self, sender: &NSMenuItem) {
+            if let Some(id) = home::represented(sender) {
+                // Once the menu has gone: opening may ask for a password.
+                on_main(move || {
+                    if let Some(u) = ui() {
+                        u.open_book(&id);
+                    }
+                });
+            }
+        }
+        #[unsafe(method(progress))]
+        fn progress(&self) {
+            ui().inspect(|u| u.progress());
+        }
+        #[unsafe(method(writeSoon))]
+        fn write_soon(&self) {
+            ui().inspect(|u| {
+                u.write_due.set(false);
+                u.save();
+            });
+        }
+        #[unsafe(method(shown))]
+        fn shown(&self) {
+            ui().inspect(|u| {
+                u.window.displayIfNeeded();
+                timing("home shown", STARTED.get().copied());
+            });
         }
         #[unsafe(method(zoomIn:))]
         fn zoom_in(&self, _sender: Option<&AnyObject>) {
@@ -386,6 +688,25 @@ define_class!(
         fn faster(&self, _sender: Option<&AnyObject>) {
             ui().inspect(|u| u.set_speed(reader::preset(u.speed.get(), true)));
         }
+        #[unsafe(method(previousSection:))]
+        fn previous_section(&self, _sender: Option<&AnyObject>) {
+            ui().inspect(|u| u.section_step(false));
+        }
+        #[unsafe(method(nextSection:))]
+        fn next_section(&self, _sender: Option<&AnyObject>) {
+            ui().inspect(|u| u.section_step(true));
+        }
+        #[unsafe(method(sectionClicks:))]
+        fn section_clicks(&self, _sender: Option<&AnyObject>) {
+            ui().inspect(|u| u.toggle_clicks());
+        }
+        #[unsafe(method(sectionSoon))]
+        fn section_soon(&self) {
+            ui().inspect(|u| {
+                u.section_due.set(false);
+                u.section_now();
+            });
+        }
         #[unsafe(method(stopReading:))]
         fn stop_reading(&self, _sender: Option<&AnyObject>) {
             ui().inspect(|u| u.stop());
@@ -395,6 +716,12 @@ define_class!(
         fn validate(&self, item: &NSMenuItem) -> Bool {
             let playback = [sel!(playPause:), sel!(previousSentence:), sel!(nextSentence:), sel!(slower:), sel!(faster:), sel!(stopReading:)];
             let ours = item.action().is_some_and(|a| playback.contains(&a));
+            if item.action() == Some(sel!(sectionClicks:)) {
+                item.setState(if ui().is_some_and(|u| u.clicks_on()) { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+            if item.action().is_some_and(|a| a == sel!(previousSection:) || a == sel!(nextSection:)) {
+                return Bool::new(ui().is_some_and(|u| u.keys_are_ours() && u.has_sections()));
+            }
             Bool::new(!ours || ui().is_some_and(|u| u.keys_are_ours()))
         }
         /// The wait for a second click is over.
@@ -421,6 +748,7 @@ define_class!(
             if let Some(u) = ui() {
                 u.title();
                 u.kick();
+                u.follow_section();
             }
         }
         #[unsafe(method(moved:))]
@@ -429,6 +757,7 @@ define_class!(
                 u.title();
                 u.redraw();
                 u.kick();
+                u.follow_section();
             }
         }
         #[unsafe(method(script))]
@@ -450,11 +779,12 @@ define_class!(
     unsafe impl NSApplicationDelegate for Target {
         #[unsafe(method(application:openURLs:))]
         fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
-            // One window, so the last one asked for.
-            let path = urls.iter().filter_map(|u| u.path()).last();
-            if let (Some(u), Some(p)) = (ui(), path) {
-                u.open(Path::new(&p.to_string()));
-            }
+            let paths: Vec<PathBuf> = urls.iter().filter_map(|u| u.path()).map(|p| p.to_string().into()).collect();
+            ui().inspect(|u| u.open_many(&paths));
+        }
+        #[unsafe(method(applicationWillTerminate:))]
+        fn terminating(&self, _note: &NSNotification) {
+            ui().inspect(|u| u.save());
         }
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _app: &NSApplication, visible: bool) -> bool {
@@ -466,17 +796,33 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Target {
+        // For the search field only: the password prompt's field is in a window of its own.
+        #[unsafe(method_id(windowWillReturnFieldEditor:toObject:))]
+        fn field_editor(&self, _window: &NSWindow, object: Option<&AnyObject>) -> Option<Retained<AnyObject>> {
+            object.and_then(|o| o.downcast_ref::<NSSearchField>()).and_then(|_| ui()).map(|u| u.editor.clone().into())
+        }
         #[unsafe(method(windowDidBecomeKey:))]
         fn keyed(&self, _note: &NSNotification) {
             ui().inspect(|u| u.keyed.set(NSProcessInfo::processInfo().systemUptime()));
         }
         #[unsafe(method(windowDidResize:))]
         fn resized(&self, _note: &NSNotification) {
-            ui().inspect(|u| u.update_bar());
+            ui().inspect(|u| {
+                u.update_bar();
+                u.title();
+            });
         }
         #[unsafe(method(windowWillClose:))]
         fn closing(&self, _note: &NSNotification) {
             ui().inspect(|u| u.close());
+        }
+    }
+
+    unsafe impl NSMenuDelegate for Target {
+        /// Open Recent is made when it is looked at.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            ui().inspect(|u| u.recent(menu));
         }
     }
 
@@ -565,35 +911,172 @@ impl Ui {
 
     fn choose(&self) {
         let panel = NSOpenPanel::openPanel(self.window.mtm());
+        panel.setAllowsMultipleSelection(self.library.is_some());
         let types = NSArray::from_retained_slice(&[NSString::from_str("pdf")]);
         // The newer way of saying this needs another framework linked.
         let _: () = unsafe { msg_send![&*panel, setAllowedFileTypes: &*types] };
         if panel.runModal() == NSModalResponseOK {
-            if let Some(path) = panel.URL().and_then(|u| u.path()) {
-                self.open(Path::new(&path.to_string()));
+            let paths: Vec<PathBuf> = panel.URLs().iter().filter_map(|u| u.path()).map(|p| p.to_string().into()).collect();
+            self.open_many(&paths);
+        }
+    }
+
+    /// One file is opened; several are added to the library, which is then shown.
+    fn open_many(&self, paths: &[PathBuf]) {
+        match paths {
+            [] => {}
+            [one] => self.open(one),
+            [first, ..] if self.library.is_none() => self.open(first),
+            many => {
+                self.window.makeKeyAndOrderFront(None);
+                // Nothing asked for before this is to open over the library.
+                self.ticket.set(self.ticket.get() + 1);
+                self.go_home();
+                for path in many {
+                    self.queue(path.clone(), None);
+                }
             }
         }
     }
 
-    /// Replaces the document, or says why not and leaves the old one.
+    /// Takes a file into the library and opens it from there.
     fn open(&self, path: &Path) {
-        let start = Instant::now();
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         self.window.makeKeyAndOrderFront(None);
+        if self.library.is_none() {
+            return self.open_file(path, None);
+        }
+        // The old sound stops now, however long the copying takes.
+        self.quiet();
+        self.ticket.set(self.ticket.get() + 1);
+        self.queue(path.into(), Some(self.ticket.get()));
+    }
+
+    fn queue(&self, path: PathBuf, ticket: Option<u64>) {
+        let Some(jobs) = &self.jobs else { return };
+        if self.waiting.get() == 0 {
+            self.round.set(0);
+            *self.error.borrow_mut() = None;
+        }
+        self.waiting.set(self.waiting.get() + 1);
+        self.round.set(self.round.get() + 1);
+        let _ = jobs.send((path, ticket));
+        unsafe { self.target.performSelector_withObject_afterDelay(sel!(progress), None, SLOW) };
+    }
+
+    /// Says how a slow import is going.
+    fn progress(&self) {
+        let left = self.waiting.get();
+        let text = (left > 0).then(|| match self.round.get() {
+            0 | 1 => home::style::ADDING.to_string(),
+            all => format!("{} {} of {all}", home::style::ADDING, all - left + 1),
+        });
+        let was = self.adding.replace(text.clone()).is_some();
+        if !self.at_home.get() {
+            match &text {
+                Some(t) => {
+                    self.notice.setStringValue(&NSString::from_str(t));
+                    self.notice.setHidden(false);
+                }
+                None if was => self.notice.setHidden(true),
+                None => {}
+            }
+        }
+        self.refresh();
+    }
+
+    fn imported(&self, path: &Path, ticket: Option<u64>, done: Result<String, Failure>) {
+        self.waiting.set(self.waiting.get().saturating_sub(1));
+        if self.adding.borrow().is_some() {
+            self.progress();
+        }
+        let wanted = ticket == Some(self.ticket.get());
+        match done {
+            Ok(id) => {
+                self.log(&format!("imported {}", &id[..8]));
+                if wanted {
+                    self.open_book(&id);
+                }
+            }
+            // The file may be fine: it is read where it is.
+            Err(Failure::Unwritable(why)) if wanted => {
+                self.open_file(path, None);
+                self.state.borrow_mut().note = Some(home::style::NOT_ADDED.into());
+                self.log(&why);
+                self.update_bar();
+            }
+            Err(e) => self.complain(e.text()),
+        }
+        self.refresh();
+    }
+
+    /// On the home page, a line that stays out of the way; while reading, an alert.
+    fn complain(&self, what: &str) {
+        self.log(&format!("error: {what}"));
+        if self.shot.is_some() {
+            eprintln!("{what}");
+            // A test run that could open nothing pictures the line saying why.
+            if self.state.borrow().doc.is_none() {
+                unsafe { self.target.performSelector_withObject_afterDelay(sel!(snap), None, 0.8) };
+            }
+        }
+        if self.at_home.get() {
+            *self.error.borrow_mut() = Some(what.into());
+            self.refresh();
+        } else if self.shot.is_none() {
+            self.alert(what);
+        }
+    }
+
+    fn open_book(&self, id: &str) {
+        let Some(library) = self.library.clone() else { return };
+        // Whatever else was on its way to being opened is not wanted now.
+        self.ticket.set(self.ticket.get() + 1);
+        let Some(book) = library.book(id) else { return self.refresh() };
+        if book.missing {
+            self.refresh();
+            return self.complain(&format!("{}: {}", book.shown_title(), home::style::MISSING));
+        }
+        let loaded = {
+            let s = self.state.borrow();
+            s.doc.is_some() && s.book.as_deref() == Some(id)
+        };
+        if loaded {
+            let _ = library.opened(id);
+            return self.show_reading();
+        }
+        self.quiet();
+        let file = library.file(&book.id, &book.extension);
+        self.open_file(&file, Some(book));
+    }
+
+    /// Replaces the document, or says why not and leaves the old one.
+    fn open_file(&self, path: &Path, book: Option<library::Book>) {
+        let start = Instant::now();
+        let name = match &book {
+            Some(b) => b.shown_title(),
+            None => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
+        };
+        let fail = |e: String| {
+            let e = e.replace(&path.display().to_string(), &name);
+            if self.at_home.get() && self.shot.is_none() { self.complain(&e) } else { self.alert(&e) }
+        };
         let doc = match Document::load(path) {
             Ok(d) => d,
-            Err(e) => return self.alert(&e),
+            Err(e) => return fail(e),
         };
         let spare = Document::load(path).ok();
-        if doc.locked() && !self.unlock(&doc, spare.as_ref(), &name) {
+        let locked = doc.locked();
+        if locked && !self.unlock(&doc, spare.as_ref(), &name) {
             return;
         }
         if doc.pages() == 0 {
-            return self.alert(&format!("{name} is damaged: it has no pages"));
+            return fail(format!("{name} is damaged: it has no pages"));
         }
         // Only if it is as good as the one on screen; if not, that one does.
         let spare = spare.filter(|s| !s.locked() && s.pages() == doc.pages());
         self.forget();
+        *self.written.borrow_mut() = None;
+        let saved = book.as_ref().and_then(|b| b.position.clone()).map(|p| Saved { page: library::page_within(p.page, doc.pages()), ..p });
         {
             let mut s = self.state.borrow_mut();
             s.doc = Some(doc.clone());
@@ -601,24 +1084,345 @@ impl Ui {
             s.reader = Some(Reader::new(s.generation, doc.pages()));
             s.pages = vec![None; doc.pages()];
             s.opened = Some(start);
+            s.book = book.as_ref().map(|b| b.id.clone());
+            s.restoring = saved.clone().filter(|p| !p.snippet.is_empty()).map(reader::Restoring::new);
         }
-        self.empty.setHidden(true);
-        self.view.setHidden(false);
+        if let (Some(library), Some(b)) = (&self.library, &book) {
+            let _ = library.opened(&b.id);
+            if b.pages == 0 {
+                let _ = library.set_info(&b.id, &b.title, doc.pages());
+            }
+        }
+        self.window.setTitle(&NSString::from_str(&name));
+        self.show_reading();
         unsafe {
             self.view.setDocument(Some(doc.raw()));
             self.view.setAutoScales(true);
         }
-        self.window.setTitle(&NSString::from_str(&name));
         self.window.makeFirstResponder(unsafe { self.view.documentView() }.as_deref().map(|v| &**v));
         self.follow();
+        // The top of the saved page, or of the book: left alone, the view can start part way down.
+        if let Some(page) = doc.page(saved.map_or(0, |p| p.page - 1)) {
+            unsafe { self.view.goToPage(&page) };
+        }
         self.title();
+        self.read_outline(path, &doc, locked);
+        self.early();
         // A test run goes to its page at once, so that pages are copied from there.
-        if let Some(s) = self.shot.as_ref().filter(|s| s.play.is_some()) {
+        if let Some(s) = self.shot.as_ref().filter(|s| s.play.as_ref().is_some_and(|p| !p.resume) && self.ran.get().is_none()) {
             if let Some(page) = doc.page(s.page - 1) {
                 unsafe { self.view.goToPage(&page) };
             }
         }
         self.kick();
+    }
+
+    /// For test runs: keys before any page is laid out, from `MURMUR_READER_EARLY`: `e` Esc, `r`
+    /// and `l` arrows, `s` Space, `m` a click where there is no text.
+    fn early(&self) {
+        let Some(keys) = std::env::var("MURMUR_READER_EARLY").ok().filter(|_| self.shot.is_some()) else { return };
+        self.ran.set(Some(Instant::now()));
+        for k in keys.chars() {
+            let laid = self.state.borrow().reader.as_ref().is_some_and(|r| r.book.is_some());
+            self.log(&format!("early {k}, laid out: {laid}"));
+            if k == 'm' {
+                let at = self.view.convertPoint_toView(NSPoint::new(40.0, self.view.bounds().mid().y), None);
+                self.state.borrow_mut().down = Some((at, 1, false, None));
+                self.up(at);
+            } else {
+                self.key_press(k);
+            }
+        }
+    }
+
+    /// For test runs: files dropped on the search field while it is being typed into.
+    fn drop_on_search(&self, paths: &[PathBuf]) {
+        let Some(responder) = self.window.firstResponder() else { return };
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        board.clearContents();
+        let items: Vec<Retained<NSPasteboardItem>> = paths
+            .iter()
+            .filter_map(|p| NSURL::fileURLWithPath(&NSString::from_str(p.to_str()?)).absoluteString())
+            .map(|url| {
+                let item = NSPasteboardItem::new();
+                item.setString_forType(&url, unsafe { NSPasteboardTypeFileURL });
+                item
+            })
+            .collect();
+        let _: Bool = unsafe { msg_send![&*board, writeObjects: &*NSArray::from_retained_slice(&items)] };
+        let info: Retained<FakeDrag> = unsafe { msg_send![super(FakeDrag::alloc(self.window.mtm()).set_ivars(board)), init] };
+        let taken: Bool = unsafe { msg_send![&*responder, performDragOperation: &*info] };
+        let typed: Option<Retained<NSString>> = unsafe { msg_send![&*responder, string] };
+        println!("drop on {}: taken {}, field reads {:?}", responder.class().name().to_string_lossy(), taken.as_bool(), typed.map(|t| t.to_string()));
+    }
+
+    // ---- Home and the library ----
+
+    /// Pauses, takes back anything about to be read, and saves the place.
+    fn quiet(&self) {
+        self.hold_off();
+        {
+            let mut s = self.state.borrow_mut();
+            s.wish_plays = false;
+            if let Some(r) = &mut s.restoring {
+                r.cancel();
+            }
+        }
+        if self.intent.get().playing {
+            self.expect(reader::Intent::toggle);
+            self.send(Cmd::Toggle { seq: self.next_seq() });
+            self.update_bar();
+        }
+        self.save();
+    }
+
+    fn go_home(&self) {
+        self.quiet();
+        // A file still being copied in is not to open over this.
+        self.ticket.set(self.ticket.get() + 1);
+        self.at_home.set(true);
+        self.view.setHidden(true);
+        self.notice.setHidden(true);
+        self.titlebar.hide();
+        self.window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+        self.window.setTitle(&NSString::from_str(NAME));
+        self.window.setSubtitle(ns_string!(""));
+        self.home.set_hidden(false);
+        self.update_bar();
+        self.refresh();
+        self.home.take_keys();
+        self.log("home");
+    }
+
+    /// The reading view, with whatever is in it.
+    fn show_reading(&self) {
+        let was = self.at_home.replace(false);
+        *self.error.borrow_mut() = None;
+        self.home.set_hidden(true);
+        self.view.setHidden(false);
+        let (name, notice) = {
+            let s = self.state.borrow();
+            let book = s.book.as_ref().and_then(|id| self.books.borrow().iter().find(|b| &b.id == id).map(|b| b.title.clone()));
+            let notice = s.reader.as_ref().filter(|r| r.full()).and_then(|r| r.book.as_ref()).and_then(Book::notice);
+            (book, notice)
+        };
+        if let Some(n) = name {
+            self.window.setTitle(&NSString::from_str(&n));
+        }
+        if let Some(text) = notice {
+            self.notice.setStringValue(&NSString::from_str(&text));
+            self.notice.setHidden(false);
+        } else {
+            self.notice.setHidden(true);
+        }
+        // With a library the book button says the title, so the window need not.
+        let hidden = if self.library.is_some() { NSWindowTitleVisibility::Hidden } else { NSWindowTitleVisibility::Visible };
+        self.window.setTitleVisibility(hidden);
+        if was {
+            self.window.makeFirstResponder(unsafe { self.view.documentView() }.as_deref().map(|v| &**v));
+            self.title();
+            self.update_bar();
+            self.kick();
+            self.log("reading");
+        }
+    }
+
+    /// Reads the library again and shows it.
+    fn refresh(&self) {
+        let Some(library) = &self.library else { return };
+        let mut newer = false;
+        let books = match library.books() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                newer = true;
+                vec![]
+            }
+            Err(e) => {
+                *self.error.borrow_mut() = Some(format!("{}: {e}", home::style::UNREADABLE));
+                vec![]
+            }
+        };
+        let items: Vec<home::Item> = books
+            .iter()
+            .map(|b| {
+                let cover = library.cover(&b.id);
+                let cover = cover.exists().then_some(cover);
+                if cover.is_none() && !b.missing && self.tried.borrow_mut().insert(b.id.clone()) {
+                    if let Some(covers) = &self.covers {
+                        let _ = covers.send((b.id.clone(), b.extension.clone()));
+                    }
+                }
+                home::Item {
+                    id: b.id.clone(),
+                    title: b.shown_title(),
+                    name: b.name.clone(),
+                    page: b.position.as_ref().map_or(1, |p| p.page),
+                    pages: b.pages,
+                    progress: b.progress,
+                    begun: b.opened > 0,
+                    missing: b.missing,
+                    cover,
+                }
+            })
+            .collect();
+        self.books.borrow_mut().clone_from(&items);
+        if self.at_home.get() {
+            let status = self.adding.borrow().clone().or_else(|| newer.then(|| home::style::NEWER.into()));
+            let error = self.error.borrow().clone();
+            self.home.show(home::State { books: items, status, error });
+        }
+    }
+
+    fn recent(&self, menu: &NSMenu) {
+        self.refresh();
+        let current = self.state.borrow().book.clone();
+        let books = self.books.borrow().clone();
+        home::fill_menu(self.window.mtm(), menu, &books, current.as_deref(), &self.target, sel!(pickBook:), None, None);
+    }
+
+    fn book_menu(&self) {
+        self.save();
+        self.refresh();
+        let current = self.state.borrow().book.clone();
+        let books = self.books.borrow().clone();
+        let menu = home::book_menu(self.window.mtm(), &books, current.as_deref(), &self.target, sel!(pickBook:), Some(sel!(open:)), Some(sel!(goHome:)));
+        let anchor = self.titlebar.anchor();
+        let below = if anchor.isFlipped() { anchor.bounds().size.height + 4.0 } else { -4.0 };
+        if self.shot.is_some() {
+            picture_menu(menu.clone(), self.shot.as_ref().map(|s| s.out.clone()).unwrap_or_default());
+        }
+        menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0.0, below), Some(anchor));
+    }
+
+    fn home_command(&self, c: home::Command) {
+        match c {
+            home::Command::Open(id) => self.open_book(&id),
+            home::Command::Add => self.choose(),
+            home::Command::Reveal(id) => {
+                let Some(library) = &self.library else { return };
+                let Some(book) = library.book(&id).filter(|b| !b.missing) else { return self.complain(home::style::MISSING) };
+                if let Some(path) = library.file(&book.id, &book.extension).to_str() {
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+                    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+                }
+            }
+            home::Command::Remove(id) => self.remove(&id),
+        }
+    }
+
+    fn remove(&self, id: &str) {
+        let Some(library) = self.library.clone() else { return };
+        let Some(book) = library.book(id) else { return };
+        let alert = NSAlert::new(self.window.mtm());
+        alert.setMessageText(&NSString::from_str(&format!("{} “{}”?", home::style::REMOVE_ASK, book.shown_title())));
+        alert.setInformativeText(&NSString::from_str(home::style::REMOVE_EXPLAINED));
+        alert.addButtonWithTitle(&NSString::from_str(home::style::REMOVE_YES));
+        alert.addButtonWithTitle(&NSString::from_str(home::style::CANCEL));
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return;
+        }
+        let trash = |p: &Path| {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(p.to_str().ok_or("the path is not text")?));
+            NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(|e| e.localizedDescription().to_string())
+        };
+        let done = library.remove(id, trash);
+        if done.is_ok() && self.state.borrow().book.as_deref() == Some(id) {
+            self.forget();
+        }
+        self.tried.borrow_mut().remove(id);
+        if let Err(e) = done {
+            self.complain(&e);
+        }
+        self.refresh();
+    }
+
+    // ---- The saved place ----
+
+    /// Where reading has got to, and how far through that is.
+    fn place_now(&self) -> Option<(String, Saved, f64)> {
+        let done = self.status.borrow().done;
+        let (doc, id, pending, marked, had_mark, moved) = {
+            let s = self.state.borrow();
+            let reader = s.reader.as_ref()?;
+            let marked = match &reader.mark {
+                Some(m) => {
+                    let book = reader.book.as_ref()?;
+                    let text = &book.sentences[book.find(m.pos)?].show;
+                    Some(Saved { page: m.pos.page, at: m.pos.at, snippet: library::snippet(text) })
+                }
+                None => None,
+            };
+            (s.doc.clone()?, s.book.clone()?, s.restoring.is_some(), marked, s.had_mark, s.scrolled)
+        };
+        let saved = reader::place_to_keep(pending, marked, had_mark, moved, || self.top(&doc) + 1)?;
+        let progress = if done {
+            1.0
+        } else if saved.page == 1 && saved.snippet.is_empty() {
+            0.0
+        } else {
+            saved.page as f64 / doc.pages() as f64
+        };
+        Some((id, saved, progress))
+    }
+
+    fn save(&self) {
+        // On the home page it was saved on the way there.
+        let (Some(library), false) = (&self.library, self.at_home.get()) else { return };
+        let Some(now) = self.place_now() else { return };
+        if self.written.borrow().as_ref() == Some(&now) {
+            return;
+        }
+        match library.set_position(&now.0, &now.1, now.2) {
+            Ok(_) => {
+                self.log(&format!("saved p{} at {}", now.1.page, now.1.at));
+                *self.written.borrow_mut() = Some(now);
+                self.written_at.set(Some(Instant::now()));
+            }
+            Err(e) => self.log(&format!("not saved: {e}")),
+        }
+    }
+
+    /// Saves now, or later if it has been done a moment ago.
+    fn save_moved(&self) {
+        let since = self.written_at.get().map_or(SAVE, |t| t.elapsed());
+        if since >= SAVE {
+            self.save();
+        } else if !self.write_due.replace(true) {
+            unsafe { self.target.performSelector_withObject_afterDelay(sel!(writeSoon), None, (SAVE - since).as_secs_f64()) };
+        }
+    }
+
+    /// Marks the saved sentence once its page is laid out, ready for Space.
+    fn restore_place(&self) {
+        let (at, asked, scrolled) = {
+            let mut s = self.state.borrow_mut();
+            let s = &mut *s;
+            let Some(r) = &mut s.reader else { return };
+            let Some(saved) = s.restoring.as_ref().map(|r| &r.saved).filter(|p| r.ready(p.page) || r.full()) else { return };
+            let Some(book) = &r.book else { return };
+            let on: Vec<(usize, usize)> = (0..book.sentences.len()).filter_map(|i| Some((i, book.pos(i)?))).filter(|x| x.1.page == saved.page).map(|x| (x.0, x.1.at)).collect();
+            let found = library::restore(saved, on.iter().map(|&(i, at)| (at, book.sentences[i].show.as_str())));
+            let i = found.map(|k| on[k].0).or_else(|| book.find(Pos { page: saved.page, at: 0 }));
+            let Some(asked) = s.restoring.take() else { return };
+            let Some(i) = i else { return };
+            r.select(i);
+            s.had_mark = true;
+            let at = r.mark.as_ref().map(|m| m.pos);
+            let scrolled = s.scrolled && asked.steps.is_empty();
+            (at, asked, scrolled)
+        };
+        let Some(at) = at else { return };
+        self.log(&format!("restored p{} at {}", at.page, at.at));
+        self.mark_changed();
+        self.state.borrow_mut().away = scrolled;
+        if !scrolled {
+            self.reveal();
+        }
+        self.seek(at, asked.plays && !self.at_home.get(), "restore position");
+        self.log_sentence();
+        for forward in asked.steps {
+            self.send(Cmd::Step { seq: self.next_seq(), forward });
+        }
     }
 
     /// Keeps the subtitle and the page copying up with scrolling.
@@ -658,11 +1462,20 @@ impl Ui {
     }
 
     fn close(&self) {
+        self.save();
         self.forget();
-        self.view.setHidden(true);
-        self.empty.setHidden(false);
-        self.window.setTitle(&NSString::from_str(NAME));
-        self.window.setSubtitle(ns_string!(""));
+        self.go_home();
+    }
+
+    /// The index of the page at the top of the view, which is where opening at a page puts it.
+    fn top(&self, doc: &Document) -> usize {
+        // A little way in, past the gap between pages.
+        const IN: f64 = 16.0;
+        let b = self.view.bounds();
+        let y = if self.view.isFlipped() { b.min().y + IN } else { b.max().y - IN };
+        let page = unsafe { self.view.pageForPoint_nearest(NSPoint::new(b.mid().x, y), true) };
+        let index = page.map_or(0, |p| unsafe { doc.raw().indexForPage(&p) });
+        if index < doc.pages() { index } else { 0 }
     }
 
     /// The index of the page in the middle of the view. PDFKit's `currentPage` does not follow
@@ -676,8 +1489,15 @@ impl Ui {
 
     fn title(&self) {
         let Some(doc) = self.state.borrow().doc.clone() else { return };
+        if self.at_home.get() {
+            return;
+        }
         let text = format!("Page {} of {}", self.current(&doc) + 1, doc.pages());
         self.window.setSubtitle(&NSString::from_str(&text));
+        if self.library.is_some() {
+            let width = self.window.frame().size.width;
+            self.titlebar.show(&self.window.title().to_string(), &text, width);
+        }
     }
 
     fn kick(&self) {
@@ -704,7 +1524,7 @@ impl Ui {
         let seen = {
             let s = self.state.borrow();
             let mark = s.reader.as_ref().and_then(|r| r.mark.as_ref()).map(|m| m.pos.page);
-            s.need.or(mark.filter(|_| playing))
+            s.going.as_ref().map(|g| g.want).or(s.restoring.as_ref().map(|r| r.saved.page)).or(s.need).or(mark.filter(|_| playing))
         };
         let seen = seen.unwrap_or_else(|| self.current(&doc) + 1);
         let focus = self.state.borrow().reader.as_ref().map_or(seen, |r| r.focus(seen)) - 1;
@@ -753,7 +1573,7 @@ impl Ui {
     /// Sends pages to be laid out off the main thread: all of them once they are all here, and
     /// until then the ones around `focus` (an index) if they are not covered yet.
     fn lay(&self, focus: usize) {
-        let (generation, pages, covered) = {
+        let (generation, pages, covered, outline) = {
             let mut s = self.state.borrow_mut();
             let count = s.pages.len();
             let full = !s.sent_full && s.pages.iter().all(Option::is_some);
@@ -771,13 +1591,23 @@ impl Ui {
             } else {
                 s.laying_window = true;
             }
-            (s.generation, pages, if full { 1..count + 1 } else { reader::trusted(&range, count) })
+            (s.generation, pages, if full { 1..count + 1 } else { reader::trusted(&range, count) }, full.then(|| s.outline.clone()))
         };
         std::thread::spawn(move || {
             let book = Book::new(layout::layout(&pages), covered);
+            let rest = outline.map(|cell| (cell, book.sentences.clone()));
             on_main(move || {
                 if let Some(u) = ui() {
                     u.laid(generation, book);
+                }
+            });
+            // With the whole text to hand, and only then waiting for the outline: the pages can be
+            // clicked whatever it takes. The child reading it is held to a time, so this ends.
+            let Some((cell, sentences)) = rest else { return };
+            let (source, made) = sections::make(cell.wait(), &sentences, pages.len(), |n| pages.get(n.wrapping_sub(1)).map(|p| &**p));
+            on_main(move || {
+                if let Some(u) = ui() {
+                    u.made(generation, source, made);
                 }
             });
         });
@@ -815,6 +1645,15 @@ impl Ui {
             self.notice.setStringValue(&NSString::from_str(&text));
             self.notice.setHidden(false);
         }
+        self.restore_place();
+        let going = {
+            let mut s = self.state.borrow_mut();
+            let ready = s.reader.as_ref().zip(s.going.as_ref()).is_some_and(|(r, g)| r.ready(g.want));
+            if ready { s.going.take() } else { None }
+        };
+        if let Some(going) = going {
+            self.arrive(going, false);
+        }
         // Something asked for before the pages were ready.
         if wish.is_some() {
             let seen = self.seen();
@@ -827,6 +1666,7 @@ impl Ui {
                 (done, s.wish_plays)
             };
             if done {
+                self.state.borrow_mut().restoring = None;
                 self.go(plays || self.intent.get().playing, "wished");
             }
         }
@@ -835,7 +1675,7 @@ impl Ui {
         self.kick();
         if self.shot.is_some() {
             let early = self.shot.as_ref().and_then(|s| s.play.as_ref()).is_some_and(|p| p.early);
-            if (early && self.ran.get().is_none()) || (full && !early) {
+            if (early || full) && !self.scripted.replace(true) {
                 unsafe { self.target.performSelector_withObject_afterDelay(sel!(script), None, if early { 0.0 } else { 0.5 }) };
             }
         }
@@ -872,6 +1712,7 @@ impl Ui {
             s.tint = mark.map_or_else(Vec::new, |m| reader::tint(m, |n| pages.get(n.wrapping_sub(1))?.as_deref()));
         }
         self.redraw();
+        self.follow_section();
     }
 
     fn redraw(&self) {
@@ -913,6 +1754,22 @@ impl Ui {
 
     /// Scrolls the start of the marked sentence into the upper third, unless it is well in view.
     fn reveal(&self) {
+        self.scroll_to_mark(false);
+    }
+
+    /// Ends a smooth scroll still on its way, which would otherwise undo a move made now.
+    fn halt_scroll(&self) {
+        let Some(clip) = unsafe { self.view.documentView() }.and_then(|v| v.enclosingScrollView()).map(|s| s.contentView()) else { return };
+        let here = clip.bounds().origin;
+        NSAnimationContext::beginGrouping();
+        NSAnimationContext::currentContext().setDuration(0.0);
+        let animator: Retained<NSClipView> = unsafe { msg_send![&*clip, animator] };
+        animator.setBoundsOrigin(here);
+        NSAnimationContext::endGrouping();
+    }
+
+    /// As `reveal`; a heading gone to is put near the top wherever it was, and at once.
+    fn scroll_to_mark(&self, heading: bool) {
         let (doc, first) = {
             let s = self.state.borrow();
             let mark = s.reader.as_ref().and_then(|r| r.mark.as_ref());
@@ -937,7 +1794,7 @@ impl Ui {
         let top = if flipped { r.min().y - to.min().y } else { to.max().y - r.max().y };
         // What the bar covers is not somewhere to read.
         let covered = self.bar.covers() / unsafe { self.view.scaleFactor() }.max(0.1);
-        let down = reader::scroll(top, top + r.size.height, to.size.height - covered);
+        let down = if heading { Some(top - (to.size.height * 0.06).max(24.0)) } else { reader::scroll(top, top + r.size.height, to.size.height - covered) };
         let x = clip.convertRect_fromView(left, Some(&self.view)).min().x;
         let aside = x < to.min().x || r.min().x > to.max().x - 20.0;
         if down.is_none() && !aside {
@@ -949,7 +1806,7 @@ impl Ui {
             to.origin.x = x - 20.0;
         }
         let to = clip.constrainBoundsRect(to).origin;
-        if bar::reduce_motion() {
+        if heading || bar::reduce_motion() {
             clip.scrollToPoint(to);
         } else {
             NSAnimationContext::beginGrouping();
@@ -1006,7 +1863,8 @@ impl Ui {
     /// Takes back a click that is still waiting.
     fn hold_off(&self) {
         unsafe { NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(begin), None) };
-        self.state.borrow_mut().pending = None;
+        let mut s = self.state.borrow_mut();
+        (s.pending, s.going, s.held) = (None, None, None);
     }
 
     /// A clicked sentence is read after a moment, so that a double click does not blurt.
@@ -1061,6 +1919,20 @@ impl Ui {
         if self.state.borrow().doc.is_none() {
             return;
         }
+        // On the way to a section: whether to read it when there.
+        if let Some(g) = &mut self.state.borrow_mut().going {
+            g.play = !g.play;
+            return;
+        }
+        {
+            // Asked before the saved place is ready: read from it when it is.
+            let mut s = self.state.borrow_mut();
+            if let Some(r) = &mut s.restoring {
+                r.space();
+                drop(s);
+                return self.kick();
+            }
+        }
         if self.state.borrow().pending.is_some() {
             unsafe { NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(begin), None) };
             return self.begin();
@@ -1105,13 +1977,24 @@ impl Ui {
         if self.state.borrow().doc.is_none() {
             return;
         }
+        // On the way to a section: stepped from there.
+        if let Some(g) = &mut self.state.borrow_mut().going {
+            g.steps.push(forward);
+            return;
+        }
         if self.state.borrow().pending.is_some() {
             unsafe { NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(begin), None) };
             self.begin();
         }
         {
             let mut s = self.state.borrow_mut();
-            (s.away, s.note, s.wish_plays) = (false, None, false);
+            (s.away, s.note, s.wish_plays, s.held) = (false, None, false, None);
+            // Before the saved place is ready: stepped from it when it is.
+            if let Some(r) = &mut s.restoring {
+                r.arrow(forward);
+                drop(s);
+                return self.kick();
+            }
         }
         if self.intent.get().placed {
             self.send(Cmd::Step { seq: self.next_seq(), forward });
@@ -1125,12 +2008,20 @@ impl Ui {
 
     /// Esc.
     fn stop(&self) {
+        // With the list of sections open, Esc only shuts it.
+        if self.glider.close() {
+            return self.log("list closed, nothing else");
+        }
         self.hold_off();
+        self.save();
         self.expect(reader::Intent::stop);
         self.send(Cmd::Stop { seq: self.next_seq() });
         {
             let mut s = self.state.borrow_mut();
             (s.away, s.note, s.need) = (false, None, None);
+            if let Some(r) = &mut s.restoring {
+                r.cancel();
+            }
             s.reader.as_mut().map(Reader::clear);
         }
         *self.status.borrow_mut() = play::Status::default();
@@ -1197,7 +2088,7 @@ impl Ui {
     fn heard(&self, st: play::Status) {
         {
             let s = self.state.borrow();
-            if st.generation != s.generation || st.seq < self.seq.get() || s.pending.is_some() {
+            if st.generation != s.generation || st.seq < self.seq.get() || s.pending.is_some() || s.going.is_some() {
                 return;
             }
         }
@@ -1209,6 +2100,9 @@ impl Ui {
         }
         if was.playing != st.playing {
             self.log(if st.playing { "playing" } else if st.done { "done" } else { "paused" });
+            if !st.playing {
+                self.save();
+            }
         }
         if let Some(at) = st.at {
             if was.at != st.at || was.seq != st.seq {
@@ -1225,8 +2119,15 @@ impl Ui {
                 }
                 if was.at != st.at {
                     self.log_sentence();
+                    self.state.borrow_mut().had_mark = true;
+                    self.save_moved();
                 }
-                if !self.state.borrow().away {
+                let held = {
+                    let mut s = self.state.borrow_mut();
+                    s.held = s.held.filter(|h| h.0 == Some(at));
+                    s.held.is_some()
+                };
+                if !held && !self.state.borrow().away && !self.at_home.get() {
                     self.reveal();
                 }
             }
@@ -1251,7 +2152,7 @@ impl Ui {
             let total = book.filter(|_| r.is_some_and(Reader::full)).map(|b| b.sentences.len());
             let preparing = st.preparing || s.pending.is_some() && !st.playing;
             bar::State {
-                shown: book.is_some_and(|b| !b.sentences.is_empty()),
+                shown: !self.at_home.get() && book.is_some_and(|b| !b.sentences.is_empty()),
                 playing: st.playing || s.pending.is_some(),
                 text: reader::bar_text(preparing, number, total, pos.map(|p| p.page)),
                 speed: self.speed.get(),
@@ -1260,8 +2161,287 @@ impl Ui {
                 away: s.away && pos.is_some(),
             }
         };
-        let width = self.window.contentView().map_or(0.0, |v| v.bounds().size.width);
-        self.bar.show(state, width);
+        let size = self.window.contentView().map_or(NSSize::ZERO, |v| v.bounds().size);
+        let button = if state.shown && state.away { bar::style::LIFT + bar::style::FOLLOW.1 } else { 0.0 };
+        self.bar.show(state, size.width);
+        // The glider keeps clear of the bar.
+        let names = if self.at_home.get() { Rc::default() } else { self.state.borrow().names.clone() };
+        let covered = if self.at_home.get() { 0.0 } else { self.bar.covers() };
+        self.glider.set_room(glider::Room { width: size.width, height: size.height, bar: covered, button });
+        self.glider.set_items(names);
+        self.follow_section();
+    }
+
+    // ---- Sections ----
+
+    /// The file's own list of contents, shown at page precision until the text is known. Read in
+    /// a child, off this thread: some take for ever.
+    fn read_outline(&self, path: &Path, doc: &Document, locked: bool) {
+        let (cell, generation) = {
+            let s = self.state.borrow();
+            (s.outline.clone(), s.generation)
+        };
+        let pages = doc.pages();
+        // A child has no password, and reading a locked file's here could hang the window: such a
+        // file does without its outline.
+        if locked {
+            let _ = cell.set(vec![]);
+            return;
+        }
+        let file = path.to_path_buf();
+        std::thread::spawn(move || {
+            let entries = sections::wanted(pdf::outline_apart(&myself(), &file), pages);
+            let _ = cell.set(entries.clone());
+            on_main(move || {
+                if let Some(u) = ui() {
+                    u.outlined(generation, entries);
+                }
+            });
+        });
+    }
+
+    fn outlined(&self, generation: u64, entries: Vec<sections::Entry>) {
+        {
+            let s = self.state.borrow();
+            if s.generation != generation || s.sectioned {
+                return;
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        self.log(&format!("sections: {} from the outline, by page", entries.len()));
+        self.set_sections(sections::by_page(&entries));
+        self.update_bar();
+    }
+
+    fn set_sections(&self, sections: Vec<Section>) {
+        let names = sections.iter().map(|s| glider::Item { title: s.title.clone(), level: s.level }).collect();
+        let mut s = self.state.borrow_mut();
+        let old = s.sections.clone();
+        let now = |i| sections::same(&old, i, &sections);
+        if let Some(g) = &mut s.going {
+            if let Some(i) = now(g.index) {
+                (g.index, g.section, g.entry) = (i, sections[i].clone(), None);
+            }
+        }
+        s.picked = s.picked.and_then(|(i, at)| Some((now(i)?, at)));
+        s.held = s.held.and_then(|(at, i)| Some((at, now(i)?)));
+        (s.sections, s.names) = (Rc::new(sections), Rc::new(names));
+    }
+
+    /// The sections of the whole text, which follow the layout they were worked out from.
+    fn made(&self, generation: u64, source: sections::Source, made: Vec<Section>) {
+        if self.state.borrow().generation != generation {
+            return;
+        }
+        self.log(&format!("sections: {} from {source:?}", made.len()));
+        self.set_sections(made);
+        self.state.borrow_mut().sectioned = true;
+        self.update_bar();
+    }
+
+    fn has_sections(&self) -> bool {
+        !self.state.borrow().sections.is_empty()
+    }
+
+    fn clicks_on(&self) -> bool {
+        let saved = NSUserDefaults::standardUserDefaults().objectForKey(ns_string!("sectionClicks"));
+        // On unless switched off.
+        saved.is_none() || NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("sectionClicks"))
+    }
+
+    fn toggle_clicks(&self) {
+        // A test run leaves the user's settings alone.
+        thread_local!(static TEST: Cell<bool> = const { Cell::new(true) });
+        let on = if self.shot.is_some() {
+            TEST.with(|t| {
+                t.set(!t.get());
+                t.get()
+            })
+        } else {
+            let on = !self.clicks_on();
+            NSUserDefaults::standardUserDefaults().setBool_forKey(on, ns_string!("sectionClicks"));
+            on
+        };
+        self.glider.set_sound(on);
+    }
+
+    /// The section being read, if the mark is on screen; otherwise the one at the top of what is.
+    fn current_section(&self) -> Option<usize> {
+        let (doc, sections) = {
+            let s = self.state.borrow();
+            (s.doc.clone()?, s.sections.clone())
+        };
+        {
+            let s = self.state.borrow();
+            if let Some(i) = s.going.as_ref().map(|g| g.index).or(s.held.map(|h| h.1)) {
+                return Some(i);
+            }
+        }
+        let marked = self.mark_in_view().filter(|&(top, bottom, height)| bottom > 0.0 && top < height).and_then(|_| self.marked_pos());
+        let at = marked.or_else(|| {
+            let seen = self.seen();
+            let s = self.state.borrow();
+            let pages = &s.pages;
+            let book = s.reader.as_ref()?.book.as_ref()?;
+            book.pos(book.first_visible(&seen, |n| pages.get(n.wrapping_sub(1))?.as_deref())?)
+        });
+        // No text on screen, or none laid out yet.
+        let at = at.unwrap_or_else(|| Pos { page: self.current(&doc) + 1, at: 0 });
+        match self.state.borrow().picked {
+            Some((i, p)) if p == at => Some(i),
+            _ => sections::holding(&sections, at),
+        }
+    }
+
+    fn section_now(&self) {
+        if self.at_home.get() || !self.has_sections() {
+            return;
+        }
+        self.sectioned_at.set(Some(Instant::now()));
+        let current = self.current_section();
+        self.glider.set_current(current);
+    }
+
+    /// Now, or in a moment if it was worked out just now, so that scrolling stays smooth.
+    fn follow_section(&self) {
+        let since = self.sectioned_at.get().map_or(SECTION, |t| t.elapsed());
+        if since >= SECTION {
+            self.section_now();
+        } else if !self.section_due.replace(true) {
+            unsafe { self.target.performSelector_withObject_afterDelay(sel!(sectionSoon), None, (SECTION - since).as_secs_f64()) };
+        }
+    }
+
+    /// Option with Up or Down.
+    fn section_step(&self, forward: bool) {
+        if self.at_home.get() || !self.has_sections() {
+            return;
+        }
+        let count = self.state.borrow().sections.len();
+        let to = match self.current_section() {
+            Some(i) if forward => Some(i + 1).filter(|&i| i < count),
+            Some(i) => i.checked_sub(1),
+            None => forward.then_some(0),
+        };
+        if let Some(to) = to {
+            self.glider.click();
+            self.jump(to);
+        }
+    }
+
+    /// Goes to a section. Reading carries on from its heading; paused, it stays paused there.
+    fn jump(&self, i: usize) {
+        if self.at_home.get() {
+            return;
+        }
+        let (section, entry, play) = {
+            let s = self.state.borrow();
+            let Some(section) = s.sections.get(i).cloned() else { return };
+            let play = self.intent.get().playing || s.pending.is_some() || s.going.as_ref().is_some_and(|g| g.play) || s.restoring.as_ref().is_some_and(|r| r.plays);
+            // Before the layout is whole the sections are the outline's, in its order.
+            (section, (!s.sectioned).then_some(i), play)
+        };
+        self.glider.close();
+        // The mark may be cleared on the way, and there may be nothing to read there.
+        self.save();
+        self.hold_off();
+        {
+            let mut s = self.state.borrow_mut();
+            (s.away, s.note, s.wish_plays, s.scrolled, s.restoring, s.picked) = (false, None, false, true, None, None);
+            s.clicks.forget();
+            if let Some(r) = &mut s.reader {
+                r.wish = None;
+            }
+        }
+        self.arrive(Going { index: i, want: section.at.page, section, entry, play, steps: vec![] }, true);
+        self.section_now();
+        self.update_bar();
+    }
+
+    /// Marks the heading, brings it near the top and reads or waits; or waits for its page.
+    fn arrive(&self, mut going: Going, asked: bool) {
+        self.halt_scroll();
+        let (landing, doc) = {
+            let s = self.state.borrow();
+            let at = going.section.at;
+            let landing = match s.reader.as_ref().and_then(|r| Some((r, r.book.as_ref()?))) {
+                Some((r, book)) if r.ready(at.page) => {
+                    // At the top of its page until now: found by name.
+                    let exact = going.entry.and_then(|k| sections::place_one(s.outline.get()?, k, &book.sentences, s.pages.get(at.page.wrapping_sub(1))?.as_deref()));
+                    sections::landing(exact.unwrap_or(at), s.pages.len(), |n| r.ready(n), |p| book.find(p), |i| book.pos(i).map_or(0, |p| p.page))
+                }
+                _ => sections::Landing::Wait(at.page),
+            };
+            (landing, s.doc.clone())
+        };
+        let Going { index, ref section, play, .. } = going;
+        let show = || {
+            if let Some(page) = doc.as_ref().and_then(|d| d.page(section.at.page - 1)) {
+                unsafe { self.view.goToPage(&page) };
+            }
+        };
+        match landing {
+            sections::Landing::Wait(page) => {
+                // The page at once; the mark and the voice when the text is known.
+                if self.intent.get().playing {
+                    self.expect(reader::Intent::toggle);
+                    self.send(Cmd::Toggle { seq: self.next_seq() });
+                }
+                self.log(&format!("going to {:?} on page {}, waiting for page {page}", section.title, section.at.page));
+                if asked {
+                    show();
+                }
+                going.want = page;
+                {
+                    let mut s = self.state.borrow_mut();
+                    s.reader.as_mut().map(Reader::clear);
+                    s.going = Some(going);
+                }
+                self.mark_changed();
+                self.kick();
+            }
+            sections::Landing::At(i) => {
+                let at = {
+                    let mut s = self.state.borrow_mut();
+                    let s = &mut *s;
+                    let at = s.reader.as_mut().and_then(|r| r.select(i).then(|| r.mark.as_ref().map(|m| m.pos))?);
+                    let Some(at) = at else { return };
+                    (s.had_mark, s.picked) = (true, Some((index, at)));
+                    // Further on than its page: that page stays on show.
+                    s.held = (at.page > section.at.page).then_some((Some(at), index));
+                    at
+                };
+                self.mark_changed();
+                if at.page > section.at.page {
+                    show();
+                } else {
+                    self.scroll_to_mark(true);
+                }
+                self.seek(at, play, "section");
+                for &forward in &going.steps {
+                    self.send(Cmd::Step { seq: self.next_seq(), forward });
+                }
+                self.log(&format!("jumped to {:?}, p{} at {}, {}", section.title, at.page, at.at, if play { "reading on" } else { "paused" }));
+                self.log_sentence();
+                self.save_moved();
+            }
+            sections::Landing::Nowhere => {
+                // Voice, mark and view agree: there is nothing to read from here.
+                self.expect(reader::Intent::stop);
+                self.send(Cmd::Stop { seq: self.next_seq() });
+                *self.status.borrow_mut() = play::Status::default();
+                {
+                    let mut s = self.state.borrow_mut();
+                    s.reader.as_mut().map(Reader::clear);
+                    s.held = Some((None, index));
+                }
+                show();
+                self.mark_changed();
+                self.log(&format!("jumped to {:?}: nothing to read from page {} on, stopped", section.title, section.at.page));
+            }
+        }
     }
 
     /// Top and bottom of the first line of the mark below the top of the view, and its height.
@@ -1277,6 +2457,14 @@ impl Ui {
     }
 
     fn user_scrolled(&self) {
+        if self.at_home.get() {
+            return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            (s.scrolled, s.held) = (true, None);
+        }
+        self.follow_section();
         let Some((top, bottom, height)) = self.mark_in_view() else { return };
         let away = self.state.borrow().away;
         if !away && !reader::still_following(true, top, bottom, height) {
@@ -1290,13 +2478,19 @@ impl Ui {
     fn keys_are_ours(&self) -> bool {
         let app = NSApplication::sharedApplication(self.window.mtm());
         let typing = self.window.firstResponder().is_some_and(|r| r.isKindOfClass(objc2::class!(NSText)));
-        self.state.borrow().doc.is_some() && app.modalWindow().is_none() && self.window.attachedSheet().is_none() && !typing
+        !self.at_home.get() && self.state.borrow().doc.is_some() && app.modalWindow().is_none() && self.window.attachedSheet().is_none() && !typing
             && (self.shot.is_some() || self.window.isKeyWindow())
     }
 
     /// Space, Left, Right, [, ] and Esc. True if the key was one of them and has been dealt with.
     fn key(&self, event: &NSEvent) -> bool {
         let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+        // Option with Up or Down, before those keys are taken for scrolling.
+        let option = event.modifierFlags() & held == NSEventModifierFlags::Option;
+        if option && matches!(event.keyCode(), 125 | 126) && self.keys_are_ours() {
+            self.section_step(event.keyCode() == 125);
+            return true;
+        }
         if event.modifierFlags().intersects(held) || !self.keys_are_ours() {
             return false;
         }
@@ -1336,6 +2530,34 @@ impl Ui {
         Some((unsafe { doc.raw().indexForPage(&page) } + 1, shown.x0, shown.y0, link))
     }
 
+    fn over_glider(&self, event: &NSEvent) -> bool {
+        let at = event.locationInWindow();
+        let hit = self.window.contentView().and_then(|c| c.hitTest(unsafe { c.superview() }.map_or(at, |s| s.convertPoint_fromView(at, None))));
+        hit.is_some_and(|h| self.glider.holds(&h))
+    }
+
+    /// The second half of a double click on the list lands on the page, which the list has just
+    /// left: it is not for the page. True for that press, and its drag and release.
+    fn swallow(&self, event: &NSEvent) -> bool {
+        let kind = event.r#type();
+        if kind != NSEventType::LeftMouseDown {
+            let mut s = self.state.borrow_mut();
+            let was = s.swallowed;
+            if kind == NSEventType::LeftMouseUp {
+                s.swallowed = false;
+            }
+            return was;
+        }
+        let on = self.over_glider(event);
+        let mut s = self.state.borrow_mut();
+        s.swallowed = !on && s.on_glider && event.clickCount() > 1;
+        s.on_glider = on || s.swallowed;
+        if s.swallowed {
+            s.clicks.forget();
+        }
+        s.swallowed
+    }
+
     fn down(&self, event: &NSEvent) {
         let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
         let count = event.clickCount();
@@ -1346,8 +2568,10 @@ impl Ui {
         let plain = !forward && !event.modifierFlags().intersects(held);
         // Asked now: PDFKit may have followed the link by the time the button comes up.
         let Some(link) = self.place(at).map(|p| p.3) else {
-            // On the bar or a scroll bar: nothing to do with the page.
-            self.state.borrow_mut().down = None;
+            // On the bar, the glider or a scroll bar: nothing to do with the page.
+            let mut s = self.state.borrow_mut();
+            s.down = None;
+            s.clicks.forget();
             return;
         };
         if std::env::var_os("MURMUR_READER_PRESSES").is_some() {
@@ -1402,7 +2626,10 @@ impl Ui {
             let before = Before { mark: r.mark.clone(), intent: if waiting { reader::Intent { placed: true, playing: true } } else { intent } };
             let data = s.pages.get(page - 1).and_then(Option::as_deref);
             let hit = r.click(page, data, x, y);
-            s.wish_plays = true;
+            (s.wish_plays, s.going, s.held) = (true, None, None);
+            if hit.is_some() {
+                s.restoring = None;
+            }
             if hit.is_some() || r.wish.is_some() {
                 s.clicks.changed(before);
             }
@@ -1540,6 +2767,10 @@ impl Ui {
 
     fn key_press(&self, k: char) {
         let (code, typed) = match k {
+            // For the home page: Tab, Down and Return.
+            't' => (48, "\t"),
+            'd' => (125, ""),
+            'n' => (36, "\r"),
             'l' => (123, ""),
             'r' => (124, ""),
             's' => (49, " "),
@@ -1547,11 +2778,15 @@ impl Ui {
             ']' => (30, "]"),
             _ => (53, ""),
         };
+        self.send_key(code, typed, NSEventModifierFlags::empty());
+    }
+
+    fn send_key(&self, code: u16, typed: &str, held: NSEventModifierFlags) {
         let typed = NSString::from_str(typed);
         let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             NSEventType::KeyDown,
             NSPoint::ZERO,
-            NSEventModifierFlags::empty(),
+            held,
             0.0,
             self.window.windowNumber(),
             None,
@@ -1568,10 +2803,21 @@ impl Ui {
     /// Starts a `play` run at the sentence asked for.
     fn run_play(&self, shot: &Shot, play: &Play) {
         let Some(doc) = self.state.borrow().doc.clone() else { return };
+        self.ran.set(Some(Instant::now()));
+        let later = |play: &Play| {
+            for &(when, _) in &play.actions {
+                unsafe { self.target.performSelector_withObject_afterDelay(sel!(act), None, when) };
+            }
+            unsafe { self.target.performSelector_withObject_afterDelay(sel!(snap), None, play.seconds) };
+        };
+        if play.resume {
+            self.log(&format!("resume, pid {}", std::process::id()));
+            self.log_sentence();
+            return later(play);
+        }
         if let Some(page) = doc.page(shot.page - 1) {
             unsafe { self.view.goToPage(&page) };
         }
-        self.ran.set(Some(Instant::now()));
         let on = self.starting_on(shot.page);
         let k = shot.sentence.unwrap_or(1);
         let at = if k < 0 { on.len() as isize + k } else { k - 1 };
@@ -1583,10 +2829,7 @@ impl Ui {
         self.mark_changed();
         self.log(&format!("play from page {} sentence {k}, pid {}", shot.page, std::process::id()));
         self.go(true, "play run");
-        for &(when, _) in &play.actions {
-            unsafe { self.target.performSelector_withObject_afterDelay(sel!(act), None, when) };
-        }
-        unsafe { self.target.performSelector_withObject_afterDelay(sel!(snap), None, play.seconds) };
+        later(play);
     }
 
     /// The next thing a `play` run was asked to do.
@@ -1597,12 +2840,22 @@ impl Ui {
         let n = DONE.with(|d| d.replace(d.get() + 1));
         let mut actions = play.actions.clone();
         actions.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(&(_, what)) = actions.get(n) else { return };
-        self.log(&format!("do {what}"));
+        let Some((_, step)) = actions.get(n) else { return };
+        self.log(&format!("do {step}"));
+        let mut rest = step.chars();
+        let Some(what) = rest.next() else { return };
+        let arg = rest.as_str();
+        let part = || arg.parse::<f64>().unwrap_or(0.0);
+        // Something else on the Mac may have put the window away, and it then takes no presses.
+        if !self.window.isVisible() {
+            self.window.orderFrontRegardless();
+        }
         match what {
             'p' => {
                 let out = shot.out.with_extension(format!("{n}.png"));
-                println!("picture {}: {}", out.display(), window_picture(self.window.windowNumber(), &out));
+                // The window server's if it will give one, else what the views draw.
+                let taken = window_picture(self.window.windowNumber(), &out);
+                println!("picture {}: {}", out.display(), taken || self.drawn_picture(&out).is_some());
             }
             'u' => self.wheel(),
             'b' => self.command(bar::Command::Follow),
@@ -1653,6 +2906,78 @@ impl Ui {
                     self.log(&format!("characters selected: {before} before, {} after", self.selected()));
                 }
             }
+            'H' | 'G' => {
+                self.glider.hover(part());
+                // Time for the list to open.
+                self.log(&self.glider.describe());
+            }
+            'W' => {
+                let notches = arg.parse::<i32>().unwrap_or(0);
+                for _ in 0..notches.unsigned_abs() {
+                    // Line units, as a mouse wheel sends; down the names is down the page.
+                    if let Some(e) = wheel_event(1, -notches.signum()) {
+                        self.glider.scroll(&e);
+                    }
+                }
+                self.log(&self.glider.describe());
+            }
+            'R' => {
+                if let Some(at) = self.glider.tick_point(part()) {
+                    self.press(at, at, 1);
+                }
+                self.log(&self.glider.describe());
+            }
+            'V' => {
+                let (a, b) = arg.split_once('-').unwrap_or((arg, arg));
+                let points = self.glider.tick_point(a.parse().unwrap_or(0.0)).zip(self.glider.tick_point(b.parse().unwrap_or(0.0)));
+                if let Some((a, b)) = points {
+                    self.press(a, b, 1);
+                }
+                self.log(&self.glider.describe());
+            }
+            'C' => {
+                if let Some(at) = self.glider.row_point(part()) {
+                    self.press(at, at, 1);
+                } else {
+                    self.log("no list to click");
+                }
+                self.log(&self.glider.describe());
+            }
+            'U' => self.send_key(126, "\u{F700}", NSEventModifierFlags::Option),
+            'D' => self.send_key(125, "\u{F701}", NSEventModifierFlags::Option),
+            'B' => {
+                if let Some(at) = self.glider.row_point(part()) {
+                    let was = self.marked();
+                    self.press(at, at, 1);
+                    let first = self.marked();
+                    self.press(at, at, 2);
+                    self.log(&format!("double click: {was:?} before, {first:?} after one, {:?} after two, {} characters selected", self.marked(), self.selected()));
+                } else {
+                    self.log("no list to click");
+                }
+            }
+            'S' => {
+                let (phase, momentum) = match arg {
+                    "b" => (1, 0),
+                    "c" => (2, 0),
+                    "e" => (4, 0),
+                    _ => (0, 2),
+                };
+                if let Some(e) = trackpad_event(-60, phase, momentum) {
+                    self.glider.scroll(&e);
+                }
+                let top = unsafe { self.view.documentView() }.and_then(|v| v.enclosingScrollView()).map_or(0.0, |s| s.contentView().bounds().origin.y);
+                self.log(&format!("page view at {top:.0}; {}", self.glider.describe()));
+            }
+            'L' => self.glider.leave(),
+            'T' => self.toggle_clicks(),
+            'I' => self.log(&self.glider.describe()),
+            'Z' => {
+                if let Some((w, h)) = arg.split_once('x') {
+                    self.window.setContentSize(NSSize::new(w.parse().unwrap_or(900.0), h.parse().unwrap_or(1000.0)));
+                }
+                self.log(&self.glider.describe());
+            }
             'o' => {
                 // On its own line, so that the borrow has ended before `open` needs the state.
                 let path = self.state.borrow().doc.as_ref().and_then(|d| unsafe { d.raw().documentURL() }).and_then(|u| u.path());
@@ -1660,28 +2985,29 @@ impl Ui {
                     self.open(Path::new(&path.to_string()));
                 }
             }
+            'h' => self.go_home(),
+            'j' => self.user_scrolled(),
+            'k' => {
+                let id = self.state.borrow().book.clone();
+                if let Some(id) = id {
+                    self.open_book(&id);
+                }
+            }
+            'n' => {
+                if let Some(path) = &play.other {
+                    self.open(path);
+                }
+            }
+            'x' => NSApplication::sharedApplication(self.window.mtm()).terminate(None),
             k => self.key_press(k),
         }
     }
 
     /// Turns a real scroll wheel over the page, a screen or so down.
     fn wheel(&self) {
-        type Make = unsafe extern "C" fn(*const c_void, u32, u32, i32, i32, i32) -> *const CGEvent;
-        unsafe extern "C" {
-            fn dlsym(handle: *const c_void, name: *const std::ffi::c_char) -> *const c_void;
-            fn CFRelease(object: *const c_void);
-        }
-        let found = unsafe { dlsym(-2isize as *const c_void, c"CGEventCreateScrollWheelEvent2".as_ptr()) };
         let Some(scroll) = unsafe { self.view.documentView() }.and_then(|v| v.enclosingScrollView()) else { return };
-        if found.is_null() {
-            return;
-        }
-        let make: Make = unsafe { std::mem::transmute(found) };
         for _ in 0..3 {
-            let cg = unsafe { make(std::ptr::null(), 0, 1, -700, 0, 0) };
-            let e: Option<Retained<NSEvent>> = unsafe { msg_send![objc2::class!(NSEvent), eventWithCGEvent: cg] };
-            unsafe { CFRelease(cg.cast()) };
-            if let Some(e) = e {
+            if let Some(e) = wheel_event(0, -700) {
                 scroll.scrollWheel(&e);
             }
         }
@@ -1730,26 +3056,122 @@ impl Ui {
                 println!("marked {n:?}: {:?}, {} boxes", i.anchors, s.tint.len());
             }
         }
+        if shot.menu {
+            self.book_menu();
+        }
         unsafe { self.target.performSelector_withObject_afterDelay(sel!(snap), None, 1.5) };
     }
 
-    /// Writes the window, title bar and all, to a PNG.
-    fn snap(&self) {
-        let Some(shot) = &self.shot else { return };
+    /// Has the views draw themselves, title bar and all, into a PNG.
+    fn drawn_picture(&self, out: &Path) -> Option<()> {
         // The view around the content draws the title and the window's background.
-        let Some(view) = self.window.contentView().and_then(|v| unsafe { v.superview() }) else { return };
-        let done = autoreleasepool(|_| {
+        let view = self.window.contentView().and_then(|v| unsafe { v.superview() })?;
+        autoreleasepool(|_| {
             let rep = view.bitmapImageRepForCachingDisplayInRect(view.bounds())?;
             view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);
             let data = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
-            std::fs::write(&shot.out, data.to_vec()).ok()
-        });
+            std::fs::write(out, data.to_vec()).ok()
+        })
+    }
+
+    /// Writes the window to a PNG.
+    fn snap(&self) {
+        let Some(shot) = &self.shot else { return };
+        if shot.exercise {
+            let (step, search, cards) = self.home.exercise();
+            println!("home: {} books, slowest scroll step {step:.1} ms, slowest search {search:.1} ms, at most {cards} cards", self.books.borrow().len());
+        }
+        self.save();
+        let done = self.drawn_picture(&shot.out);
         // What the window server shows, filters and all, which drawing into a bitmap leaves out.
         let screen = shot.out.with_extension("screen.png");
         println!("window server picture: {}", window_picture(self.window.windowNumber(), &screen));
         println!("overlays on screen: {}, subtitle: {}", self.state.borrow().overlays.iter().filter(|o| o.window().is_some()).count(), self.window.subtitle());
         std::process::exit(i32::from(done.is_none()));
     }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and this has no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<NSPasteboard>]
+    /// Enough of a drag for `shot --drop`: only its pasteboard is asked for.
+    struct FakeDrag;
+
+    impl FakeDrag {
+        #[unsafe(method_id(draggingPasteboard))]
+        fn board(&self) -> Retained<NSPasteboard> {
+            self.ivars().clone()
+        }
+    }
+);
+
+/// Pictures an open menu, a moment after it has opened, and closes it. For `shot` only.
+fn picture_menu(menu: Retained<NSMenu>, out: PathBuf) {
+    thread_local!(static OPEN: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) });
+    OPEN.with(|m| *m.borrow_mut() = Some(menu));
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(900));
+        // The main queue is served while a menu is tracked, which timers in the default mode are not.
+        on_main(move || {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let windows = NSApplication::sharedApplication(mtm).windows();
+            for (n, w) in windows.iter().enumerate().filter(|(_, w)| w.isVisible()) {
+                let to = out.with_extension(format!("menu{n}.png"));
+                println!("picture {} {}: {}", to.display(), w.class().name().to_string_lossy(), window_picture(w.windowNumber(), &to));
+            }
+            OPEN.with(|m| {
+                // Let go before the menu is told, which may call back.
+                let open = m.borrow_mut().take();
+                if let Some(menu) = open {
+                    menu.cancelTracking();
+                }
+            });
+        });
+    });
+}
+
+/// A trackpad's scroll, with the phases that say which part of a gesture it is.
+fn trackpad_event(by: i32, phase: i64, momentum: i64) -> Option<Retained<NSEvent>> {
+    unsafe extern "C" {
+        fn dlsym(handle: *const c_void, name: *const std::ffi::c_char) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+    type Make = unsafe extern "C" fn(*const c_void, u32, u32, i32, i32, i32) -> *const CGEvent;
+    type Set = unsafe extern "C" fn(*const CGEvent, u32, i64);
+    let (make, set) = unsafe { (dlsym(-2isize as *const c_void, c"CGEventCreateScrollWheelEvent2".as_ptr()), dlsym(-2isize as *const c_void, c"CGEventSetIntegerValueField".as_ptr())) };
+    if make.is_null() || set.is_null() {
+        return None;
+    }
+    let (make, set): (Make, Set) = unsafe { (std::mem::transmute(make), std::mem::transmute(set)) };
+    let cg = unsafe { make(std::ptr::null(), 0, 1, by, 0, 0) };
+    // kCGScrollWheelEventScrollPhase and MomentumPhase.
+    unsafe {
+        set(cg, 99, phase);
+        set(cg, 123, momentum);
+    }
+    let e: Option<Retained<NSEvent>> = unsafe { msg_send![objc2::class!(NSEvent), eventWithCGEvent: cg] };
+    unsafe { CFRelease(cg.cast()) };
+    e
+}
+
+/// A scroll wheel's event, for test runs: `units` 0 for points, 1 for the lines a wheel sends.
+fn wheel_event(units: u32, by: i32) -> Option<Retained<NSEvent>> {
+    type Make = unsafe extern "C" fn(*const c_void, u32, u32, i32, i32, i32) -> *const CGEvent;
+    unsafe extern "C" {
+        fn dlsym(handle: *const c_void, name: *const std::ffi::c_char) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+    let found = unsafe { dlsym(-2isize as *const c_void, c"CGEventCreateScrollWheelEvent2".as_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    let make: Make = unsafe { std::mem::transmute(found) };
+    let cg = unsafe { make(std::ptr::null(), units, 1, by, 0, 0) };
+    let e: Option<Retained<NSEvent>> = unsafe { msg_send![objc2::class!(NSEvent), eventWithCGEvent: cg] };
+    unsafe { CFRelease(cg.cast()) };
+    e
 }
 
 #[repr(C)]
@@ -1831,9 +3253,28 @@ fn menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     item(&m, "Quit Murmur Reader", sel!(terminate:), "q", None);
     let m = sub("File");
     item(&m, "Open…", sel!(open:), "o", Some(target));
+    let recent = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Open Recent"));
+    recent.setDelegate(Some(ProtocolObject::from_ref(target)));
+    let holder = NSMenuItem::new(mtm);
+    holder.setTitle(ns_string!("Open Recent"));
+    holder.setSubmenu(Some(&recent));
+    m.addItem(&holder);
+    item(&m, home::style::HOME, sel!(goHome:), "h", Some(target));
+    if let Some(i) = m.itemWithTitle(&NSString::from_str(home::style::HOME)) {
+        i.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    }
+    line(&m);
     item(&m, "Close", sel!(performClose:), "w", None);
     let m = sub("Edit");
+    item(&m, "Undo", sel!(undo:), "z", None);
+    item(&m, "Redo", sel!(redo:), "z", None);
+    if let Some(i) = m.itemWithTitle(ns_string!("Redo")) {
+        i.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    }
+    line(&m);
+    item(&m, "Cut", sel!(cut:), "x", None);
     item(&m, "Copy", sel!(copy:), "c", None);
+    item(&m, "Paste", sel!(paste:), "v", None);
     item(&m, "Select All", sel!(selectAll:), "a", None);
     let m = sub("View");
     item(&m, "Zoom In", sel!(zoomIn:), "+", Some(target));
@@ -1855,6 +3296,14 @@ fn menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     key("Faster", sel!(faster:), "]");
     line(&m);
     key("Stop", sel!(stopReading:), "\u{1b}");
+    line(&m);
+    for (title, action, arrow) in [("Previous Section", sel!(previousSection:), "\u{F700}"), ("Next Section", sel!(nextSection:), "\u{F701}")] {
+        item(&m, title, action, arrow, Some(target));
+        if let Some(i) = m.itemWithTitle(&NSString::from_str(title)) {
+            i.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
+        }
+    }
+    item(&m, "Section Clicks", sel!(sectionClicks:), "", Some(target));
     let m = sub("Window");
     item(&m, "Minimize", sel!(performMiniaturize:), "m", None);
     item(&m, "Zoom", sel!(performZoom:), "", None);
@@ -1889,19 +3338,6 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     view.setHidden(true);
     content.addSubview(&view);
 
-    let middle = NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxXMargin | NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxYMargin;
-    let empty = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new((size.0 - 320.0) / 2.0, (size.1 - 80.0) / 2.0), NSSize::new(320.0, 80.0)));
-    empty.setAutoresizingMask(middle);
-    let words = NSTextField::labelWithString(ns_string!("Open a PDF, or drop one here."), mtm);
-    words.setFrame(NSRect::new(NSPoint::new(0.0, 48.0), NSSize::new(320.0, 20.0)));
-    words.setAlignment(NSTextAlignment::Center);
-    words.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    empty.addSubview(&words);
-    let button = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Open…"), Some(&target), Some(sel!(open:)), mtm) };
-    button.setFrame(NSRect::new(NSPoint::new(110.0, 8.0), NSSize::new(100.0, 32.0)));
-    empty.addSubview(&button);
-    content.addSubview(&empty);
-
     let notice = NSTextField::labelWithString(ns_string!("No text to read in this document: it may be a scan."), mtm);
     // At the top: the bar has the bottom.
     notice.setFrame(NSRect::new(NSPoint::new((size.0 - 340.0) / 2.0, size.1 - 28.0), NSSize::new(340.0, 20.0)));
@@ -1931,16 +3367,60 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
         }
     });
     let bar = Bar::new(mtm, &content, &reader::PRESETS, &voices, send);
+    let quiet = shot.is_some() || audio::level(std::env::var_os("MURMUR_READER_MUTE").as_deref()) == 0.0;
+    let glider = Glider::new(mtm, &content, quiet, shot.is_some(), Box::new(|c| {
+        let Some(u) = ui() else { return };
+        match c {
+            glider::Command::Go(i) => u.jump(i),
+            glider::Command::Pass(e) => {
+                u.log("scroll handed to the page");
+                if let Some(scroll) = unsafe { u.view.documentView() }.and_then(|v| v.enclosingScrollView()) {
+                    scroll.scrollWheel(&e);
+                    u.user_scrolled();
+                }
+            }
+            glider::Command::Pointed(i) => {
+                let title = u.state.borrow().sections.get(i).map(|s| s.title.clone()).unwrap_or_default();
+                u.log(&format!("pointed {i} {title:?}, {} clicks", u.glider.clicks()));
+            }
+        }
+    }));
+    // Last, so that it lies over the rest.
+    let home = Home::new(mtm, &content, Box::new(|c| {
+        // Once the view it came from has finished with the event.
+        on_main(move || {
+            if let Some(u) = ui() {
+                u.home_command(c);
+            }
+        });
+    }));
+    let editor: Retained<FieldEditor> = unsafe { msg_send![FieldEditor::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    editor.setFieldEditor(true);
+    let editor = Retained::into_super(editor);
+    let titlebar = TitleBar::new(mtm, &window, &target, sel!(goHome:), sel!(bookMenu:));
+    // A test run only has a library if it is told where one is.
+    let given = std::env::var_os("MURMUR_READER_DATA");
+    let dir = if shot.is_some() && given.as_ref().is_none_or(|d| d.is_empty()) { None } else { library::data_dir(given, std::env::var_os("HOME")) };
+    let library = dir.map(Library::new);
+    let covers = library.clone().map(cover_thread);
+    let jobs = library.clone().zip(covers.clone()).map(|(l, c)| import_thread(l, c));
     Rc::new(Ui {
-        window, view, empty, notice, target, shot, bar, voice_tx,
+        editor, library, jobs, covers, home, titlebar, at_home: Cell::new(true), books: RefCell::default(), waiting: Cell::new(0), round: Cell::new(0),
+        ticket: Cell::new(0), adding: RefCell::default(), error: RefCell::default(), tried: RefCell::default(), written: RefCell::default(),
+        written_at: Cell::new(None), write_due: Cell::new(false), scripted: Cell::new(false),
+        window, view, notice, target, shot, bar, glider, sectioned_at: Cell::new(None), section_due: Cell::new(false), voice_tx,
         status: RefCell::default(), seq: Cell::new(0), intent: Cell::default(), speed: Cell::new(speed), voice: RefCell::new(voice),
         ran: Cell::new(None), asked: Cell::new(None),
         keyed: Cell::new(0.0), state: RefCell::default(),
     })
 }
 
+/// When the app was started, for timing.
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
 /// Runs the app, opening `file` if there is one.
 pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
+    let _ = STARTED.set(Instant::now());
     let mtm = MainThreadMarker::new().expect("main thread");
     // Without this AppKit also takes the words on the command line for files to open.
     let defaults = NSUserDefaults::standardUserDefaults();
@@ -1966,6 +3446,7 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
     UI.with(|c| {
         let _ = c.set(u.clone());
     });
+    u.glider.set_sound(u.shot.is_some() || u.clicks_on());
     u.window.center();
     if shooting {
         u.window.orderFrontRegardless();
@@ -1974,10 +3455,34 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
     }
+    u.refresh();
+    u.home.take_keys();
+    unsafe { u.target.performSelector_withObject_afterDelay(sel!(shown), None, 0.0) };
     match file {
         Some(f) => u.open(&f),
-        None if shooting => unsafe { u.target.performSelector_withObject_afterDelay(sel!(snap), None, 0.5) },
-        None => {}
+        None => {
+            if let Some(s) = &u.shot {
+                // Time for covers that are still to be drawn.
+                if s.bottom {
+                    u.home.to_bottom();
+                }
+                // With a drop the words are typed, as at the keyboard, not set.
+                u.home.script(if s.drop.is_empty() { &s.search } else { "" }, s.focus);
+                for &(w, h) in &s.resize {
+                    u.window.setContentSize(NSSize::new(w, h));
+                    u.window.displayIfNeeded();
+                }
+                for k in s.keys.chars() {
+                    u.key_press(k);
+                }
+                if !s.drop.is_empty() {
+                    u.home.type_search(&s.search);
+                    u.drop_on_search(&s.drop);
+                }
+                let wait = s.play.as_ref().map_or(1.5, |p| p.seconds);
+                unsafe { u.target.performSelector_withObject_afterDelay(sel!(snap), None, wait) };
+            }
+        }
     }
     app.run();
 }

@@ -6,10 +6,15 @@
 mod alike;
 mod audio;
 mod bar;
+mod cover;
+mod glider;
+mod home;
 mod layout;
+mod library;
 mod pdf;
 mod play;
 mod reader;
+mod sections;
 #[allow(dead_code)]
 mod text;
 mod ui;
@@ -152,9 +157,11 @@ fn run(args: Args, to: &mut impl Write) -> Result<std::io::Result<()>, String> {
 
 /// `shot <file> --page N [--sentence K] [--size WxH] [--zoom F] [--click] [--at x,y] [--keys rrl] [--dark] out.png`:
 /// for checking the window's drawing and clicks. Not for users, so not in the usage line.
-/// With no file, the window is pictured as it starts.
+/// With no file, the home page is pictured; `--search words`, `--focus N` and `--exercise` are for
+/// it, and `--menu` also pictures the book menu. `shot`, `play` and `add` use a library only if
+/// `MURMUR_READER_DATA` names one.
 fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
-    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, out: PathBuf::new(), play: None };
+    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, out: PathBuf::new(), play: None, search: String::new(), focus: None, menu: false, exercise: false, bottom: false, resize: vec![], drop: vec![] };
     let mut files = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -175,6 +182,18 @@ fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
             }
             Some("--dark") => out.dark = true,
             Some("--light") => out.light = true,
+            Some("--search") => out.search = value()?.into(),
+            Some("--focus") => out.focus = Some(value()?.parse().ok()?),
+            Some("--menu") => out.menu = true,
+            Some("--exercise") => out.exercise = true,
+            Some("--bottom") => out.bottom = true,
+            Some("--drop") => out.drop.push(PathBuf::from(value()?)),
+            Some("--resize") => {
+                for size in value()?.split(',') {
+                    let (w, h) = size.split_once('x')?;
+                    out.resize.push((w.parse().ok()?, h.parse().ok()?));
+                }
+            }
             _ => files.push(PathBuf::from(a)),
         }
     }
@@ -186,7 +205,7 @@ fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
 /// `play <file> --page N [--sentence K] --seconds S [--speed X] [--early] [--do 3:s,5:p] [--size WxH] [--dark] out.png`:
 /// reads aloud at no volume, logging each sentence as it starts. For testing; not for users.
 fn play(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
-    let mut play = ui::Play { seconds: 10.0, speed: 1.0, early: false, actions: vec![] };
+    let mut play = ui::Play { seconds: 10.0, speed: 1.0, early: false, actions: vec![], resume: false, other: None };
     let mut rest = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -195,10 +214,12 @@ fn play(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
             Some("--seconds") => play.seconds = value()?.parse().ok()?,
             Some("--speed") => play.speed = value()?.parse().ok()?,
             Some("--early") => play.early = true,
+            Some("--resume") => play.resume = true,
+            Some("--other") => play.other = Some(PathBuf::from(value()?)),
             Some("--do") => {
                 for step in value()?.split(',') {
                     let (at, what) = step.split_once(':')?;
-                    play.actions.push((at.parse().ok()?, what.chars().next()?));
+                    play.actions.push((at.parse().ok()?, (!what.is_empty()).then(|| what.to_string())?));
                 }
             }
             _ => rest.push(a.clone()),
@@ -209,16 +230,49 @@ fn play(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
     Some((file, shot))
 }
 
+/// `sections <file>`: the sections the glider would show, as "level page offset title", after
+/// where the names came from. For testing; not for users.
+fn list_sections(file: &std::path::Path, to: &mut impl Write) -> Result<std::io::Result<()>, String> {
+    let doc = pdf::Document::open(file)?;
+    let outline = sections::wanted(pdf::outline_apart(&std::env::current_exe().unwrap_or_default(), file), doc.pages());
+    let pages: Vec<layout::Page> = (0..doc.pages()).map(|i| doc.capture(i)).collect();
+    let out = layout::layout(&pages);
+    let start = Instant::now();
+    let (source, found) = sections::make(&outline, &out.sentences, pages.len(), |n| pages.get(n.wrapping_sub(1)));
+    eprintln!("{} sections from {source:?}, in {} ms", found.len(), start.elapsed().as_millis());
+    Ok(found.iter().try_for_each(|s| writeln!(to, "{} {} {} {}", s.level, s.at.page, s.at.at, s.title)).and_then(|()| to.flush()))
+}
+
 fn main() {
     // One core is already ten times faster than speech; more only burns battery. Set here, before
     // any thread starts, which is what makes changing the environment safe.
     unsafe { std::env::set_var("RAYON_NUM_THREADS", "1") };
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     match raw.first().map(|a| a.to_string_lossy()).as_deref() {
+        // This program run again to look at a file: see cover.rs.
+        Some(cover::COMMAND) => std::process::exit(cover::child(&raw[1..])),
         // Finder and `open` start the app with nothing, or with flags of their own.
         None => return ui::run(None, None),
         Some(a) if a.starts_with('-') => return ui::run(None, None),
         Some("open") if raw.len() == 2 => return ui::run(Some(PathBuf::from(&raw[1])), None),
+        // Fills a test library, never the user's own: it needs to be told where.
+        Some("add") => {
+            let Some(dir) = std::env::var_os("MURMUR_READER_DATA").filter(|d| !d.is_empty()) else {
+                eprintln!("add needs MURMUR_READER_DATA");
+                std::process::exit(1);
+            };
+            let library = library::Library::new(dir.into());
+            for file in &raw[1..] {
+                match ui::import(&library, file.as_ref()) {
+                    Ok(id) => {
+                        ui::make_cover(&library, &id, "pdf");
+                        println!("{id}");
+                    }
+                    Err(e) => eprintln!("{}", e.text()),
+                }
+            }
+            return;
+        }
         Some("shot") => {
             if let Some((file, shot)) = shot(&raw[1..]) {
                 return ui::run(file, Some(shot));
@@ -228,6 +282,14 @@ fn main() {
             if let Some((file, shot)) = play(&raw[1..]) {
                 return ui::run(file, Some(shot));
             }
+        }
+        Some("sections") if raw.len() == 2 => {
+            let mut to = std::io::BufWriter::new(std::io::stdout().lock());
+            if let Err(e) = list_sections(raw[1].as_ref(), &mut to) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
         }
         _ => {}
     }

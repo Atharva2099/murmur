@@ -6,14 +6,21 @@ edition = "2024"
 [dependencies]
 objc2 = "0.6.5"
 # Only what is used, as in Murmur: the default features link AppKit, CoreGraphics and more.
-objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "PDFPage", "PDFSelection", "PDFView", "PDFPageOverlayViewProvider", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFAction", "PDFActionGoTo", "PDFDestination", "PDFDocument", "PDFOutline", "PDFPage", "PDFSelection", "PDFView", "PDFPageOverlayViewProvider", "objc2-app-kit", "objc2-core-foundation"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "objc2-core-foundation", "NSAccessibility", "NSAlert", "NSAnimation", "NSAnimationContext", "NSGlassEffectView", "NSPopUpButton", "NSScroller", "NSVisualEffectView", "NSWorkspace", "NSAppearance", "NSApplication", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSColor", "NSControl", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScrollView", "NSSecureTextField", "NSText", "NSTextField", "NSView", "NSWindow",
+    "std", "objc2-core-foundation", "NSAccessibility", "NSAlert", "NSAnimation", "NSAnimationContext", "NSGlassEffectView", "NSHapticFeedback", "NSSound", "NSImageView", "NSLayoutConstraint", "NSPasteboardItem", "NSSearchField", "NSTitlebarAccessoryViewController", "NSTrackingArea", "NSViewController", "NSPopUpButton", "NSScroller", "NSVisualEffectView", "NSWorkspace", "NSAppearance", "NSApplication", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSColor", "NSControl", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScrollView", "NSSecureTextField", "NSText", "NSTextField", "NSTextView", "NSView", "NSWindow",
 ] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSFileManager", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+# Already in the lockfile through the tokenizer; here for the library's index.
+serde_json = "1"
 # The voice, as Murmur builds it. "hf" only adds the tokenizer: nothing here downloads.
 ptts = { version = "=0.10.1", features = ["hf", "accelerate"], default-features = false }
+
+# Debug builds are not needed here; should one be made, it is kept small.
+[profile.dev]
+debug = false
+incremental = false
 
 [profile.release]
 opt-level = 3

@@ -1,6 +1,6 @@
 # Murmur Reader: project plan
 
-A native macOS app, in Rust, that opens PDFs and DRM-free EPUBs and reads them aloud with Murmur's local voice. It highlights each sentence as it speaks, and clicking a sentence starts reading there. No cloud, no Electron, no Accessibility permission.
+A native macOS app, in Rust, that opens PDFs, web articles and DRM-free EPUBs and reads them aloud with Murmur's local voice. It highlights each sentence as it speaks, and clicking a sentence starts reading there. No cloud, no Electron, no Accessibility permission.
 
 Murmur stays a standalone menu bar app. Both live in this repo, in separate folders, so one Claude Code session opened at the repo root can see both. **Nothing in this plan changes the code in `murmur/` or the installed Murmur app.**
 
@@ -39,7 +39,7 @@ Each folder is its own Cargo package with its own lockfile. **Do not add a Cargo
 | `text.rs`, `alike.rs` | Copy as is, with tests |
 | `Voice`, `seams`, `close_gaps` (`engine.rs`) | Copy; point the model path at Murmur's folder |
 | `Player`, `on_main`, `give_back_memory`, `set_env` (`mac.rs`) | Copy; leave the Accessibility code behind |
-| `dial.rs` | Copy in milestone 5; it calls Murmur's `ui`, so it needs small changes |
+| `dial.rs` | Copy in milestone 6; it calls Murmur's `ui`, so it needs small changes |
 | Section and line word lists (`page.rs`) | Not used in v1, which skips no sections |
 | Playback loop, `Engine` (`engine.rs`) | **Rewrite.** It is tied to Accessibility elements, windows and scrolling in other apps |
 | Hotkey, pasteboard, scroll wheel, Accessibility code | Not used |
@@ -52,7 +52,9 @@ Keep these behaviours in the new loop: 8 seconds of speech made ahead (scaled by
 ```text
 reader/src/
 ├── main.rs      app, window, menu, shortcuts, media keys
-├── ui.rs        playback bar, later the sidebar
+├── ui.rs        reading window
+├── bar.rs       playback bar, and its looks
+├── home.rs      milestone 3: home page and book menu, and their looks
 ├── reader.rs    playback loop: play, pause, next, back, jump, unload
 ├── voice.rs     speech, copied
 ├── audio.rs     audio output, copied
@@ -61,8 +63,12 @@ reader/src/
 ├── layout.rs    pure logic: reading order, headers, hyphens, sentences
 ├── pdf.rs       PDFKit view, page capture, highlight, click to sentence
 ├── library.rs   milestone 3
-├── epub.rs      milestone 4
-└── dial.rs      milestone 5
+├── sections.rs  milestone 3: the sections of a document
+├── glider.rs    milestone 3: the column of ticks and its list, and their looks
+├── article.rs   milestone 4: fetching and cleaning articles
+├── web.rs       milestone 4: the locked-down page view
+├── epub.rs      milestone 5
+└── dial.rs      milestone 6
 ```
 
 ### One document model
@@ -103,7 +109,7 @@ PDF and EPUB both produce the same thing, so the playback loop never needs to kn
 - The reader's own small script runs in an isolated content world to highlight, scroll and report clicks.
 
 ### Controls
-Space: play or pause · ← →: previous or next sentence · `[` `]`: speed · ⌘O: open · ⌘F: find · ⌘\\: sidebar
+Space: play or pause · ← →: previous or next sentence · `[` `]`: speed · ⌘O: open · ⌘F: find · ⇧⌘H: home
 
 If you scroll away while it is reading, following stops and a "Back to reading" button appears.
 
@@ -126,26 +132,42 @@ Open one PDF in a window, click a sentence, hear it, see it highlighted. Include
 **Done when:** you can listen to a whole paper without a wrong highlight, stuck playback or an audio glitch, including after a 2-minute pause, and Murmur still installs and works as before.
 
 ### 3. Library
-Drag and drop, "Open With", sidebar with search by title, the contents list, and saved positions.
+The reading view and playback bar from milestone 2 are approved: leave their look alone.
 
-**Done when:** you can quit mid-sentence, reopen, and continue at that sentence, and importing a file twice gives one entry.
+**Step 1: home page and book menu.** The app opens on a home page: continue reading, all books with covers and progress, search by title, drag and drop, and "Open With". While reading, a menu in the title bar switches books or goes home. Positions are saved. This replaces the sidebar.
 
-### 4. EPUB
-Parser, locked-down view, highlighting, click to read, contents, and font size. Follows the system's light or dark mode.
+**Step 2: section glider.** A thin column of ticks at the side of the page, one per section, with the current one brighter. Pointing at it opens the list of section names, with the current section coloured. Gliding over it with the pointer or scrolling moves through the sections, with a crisp, quiet click for each one passed, like a dial; letting go jumps there. The click can be turned off. Section names come from the PDF's own contents list; without one, from the book's printed contents pages matched to its headings; without those, from the headings alone. ⌥↑ and ⌥↓ go to the previous and next section.
+
+**Done when:** you can quit mid-sentence, reopen, and continue at that sentence; importing a file twice gives one entry; and you can reach any section of a book in one glide.
+
+### 4. Web articles
+Reading blogs and articles like Safari's reader mode, from a pasted link. WebKit is used in two separate ways:
+
+- **Fetching, hidden:** a `WKWebView` that is never shown loads the link once, with no logins and nothing kept afterwards (a non-persistent data store). Mozilla's Readability, bundled with the app, finds the article. The view is then closed.
+- **Reading, visible:** a second view shows only the cleaned, saved copy, as described under EPUB: page JavaScript off, no network, images from a private scheme.
+
+Our own code cleans the result again with a short list of allowed tags, since Readability does not make a page safe. The article and its pictures are saved in the library, so it opens offline and keeps its place. Voice, bar, highlighting, click to read and the section glider work as they do for PDFs. Text size can be changed, and the page follows light or dark mode. PDFs do not use WebKit.
+
+Pages behind a login or paywall may come through cut short: the app has no logins, and says so when an article looks cut off. A browser button that hands over the open page is a later step.
+
+**Done when:** ten real articles from different sites read correctly; hostile pages are cleaned or refused; nothing is fetched except the link that was added and what its page needs; and WebKit's memory is measured and given back when the article is closed.
+
+### 5. EPUB
+Parser and contents, shown in the view made for articles.
 
 **Done when:** three real EPUBs read correctly, hostile test files are rejected or cleaned, and no network requests are made.
 
-### 5. Polish
+### 6. Polish
 Do these in the order you miss them: OCR for scanned pages, Murmur's speed dial, find in EPUBs, covers, sepia and font choice, Liquid Glass, and support for Reduce Motion, Reduce Transparency and Increase Contrast.
 
 ## 5. Rules
-1. The app makes no network requests.
+1. The app goes online only to fetch an article the user has added a link to. Nothing else makes a network request, and what is read aloud stays on the Mac.
 2. Imported files are untrusted: malformed ones give an error, not a crash.
 3. Pure logic has unit tests, including the playback loop's unload and drain states.
-4. Memory and app size are **measured, not promised**. Record both at the end of milestones 2 and 4, counting WebKit's helper processes, and set targets from those numbers.
+4. Memory and app size are **measured, not promised**. Record both at the end of milestones 2, 4 and 5, counting WebKit's helper processes, and set targets from those numbers.
 
 ## 6. Not in v1
-Web articles, RSS, browser handoff, automatic skipping of captions, tables or references, renaming, filter chips, notes, sync, and any change to Murmur. The shared document model leaves room for web articles later.
+RSS, browser handoff, automatic skipping of captions, tables or references, renaming, filter chips, notes, sync, and any change to Murmur.
 
 ## 7. Starting the build
 Work on a branch and merge to `main` once the bare reader (milestone 2) works. Open Claude Code at the repo root and say:

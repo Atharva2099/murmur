@@ -1,14 +1,53 @@
 //! Opening a PDF and copying its pages, one at a time, into plain data. The command line and the
 //! app share the document, so a file is only opened once.
 
+use crate::cover;
 use crate::layout::{Page, Rect};
+use crate::sections::{self, Entry};
 use objc2::{AnyThread, rc::Retained, rc::autoreleasepool};
 use objc2_core_foundation::CGAffineTransform;
 use objc2_foundation::{NSRange, NSString, NSURL};
-use objc2_pdf_kit::{PDFDisplayBox, PDFDocument, PDFPage};
-use std::io::Read;
+use objc2_pdf_kit::{PDFActionGoTo, PDFDisplayBox, PDFDocument, PDFOutline, PDFPage};
+use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// The most lines of an outline looked at, the deepest followed, and the longest spent on it: a
+/// file can claim an outline of any size, or one that goes round in a circle.
+const OUTLINE: usize = 5_000;
+const DEEPEST: u8 = 8;
+const PATIENCE: Duration = Duration::from_millis(300);
+/// PDFKit itself takes minutes over some outlines, in calls that cannot be cut short, so the app
+/// has a child process read it, and gives that this long and this much to say.
+const APART: Duration = Duration::from_secs(3);
+const SAID: u64 = 2 << 20;
+
+/// The child's side: "level page y title", a line each.
+pub fn say_outline(file: &Path) -> i32 {
+    let Ok(doc) = Document::open(file) else { return 1 };
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for e in doc.outline() {
+        let y = e.y.map_or("-".into(), |y| format!("{y:.1}"));
+        if writeln!(out, "{} {} {y} {}", e.level, e.page, sections::tidy(&e.title)).is_err() {
+            return 1;
+        }
+    }
+    i32::from(out.flush().is_err())
+}
+
+fn heard(line: &str) -> Option<Entry> {
+    let mut parts = line.splitn(4, ' ');
+    let level = parts.next()?.parse().ok()?;
+    let page = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok();
+    Some(Entry { title: parts.next()?.into(), level, page, y })
+}
+
+/// A file's outline, read by `exe` run again. Nothing if it takes too long.
+pub fn outline_apart(exe: &Path, file: &Path) -> Vec<Entry> {
+    let said = cover::run(exe, &[cover::COMMAND.as_ref(), "outline".as_ref(), file.as_os_str()], APART, SAID);
+    said.filter(|s| s.0 == 0).map_or_else(Vec::new, |s| String::from_utf8_lossy(&s.1).lines().filter_map(heard).collect())
+}
 
 /// More characters than any printed page has. A file that claims more is cut off rather than
 /// left to take minutes and gigabytes.
@@ -104,6 +143,65 @@ impl Document {
             return None;
         }
         unsafe { self.0.pageAtIndex(index) }
+    }
+
+    /// The file's own list of contents, as far as it can be followed. Lines that point nowhere
+    /// are left out; what is under them still counts.
+    pub fn outline(&self) -> Vec<Entry> {
+        let until = Instant::now() + PATIENCE;
+        let mut out = vec![];
+        autoreleasepool(|_| {
+            let Some(root) = (unsafe { self.0.outlineRoot() }) else { return };
+            // Each with its children still to come: the next one, and how many there are.
+            let count = |o: &PDFOutline| unsafe { o.numberOfChildren() }.min(OUTLINE);
+            let n = count(&root);
+            let mut stack = vec![(root, 0, n)];
+            let mut seen = 0;
+            while let Some(top) = stack.last_mut() {
+                if top.1 >= top.2 {
+                    stack.pop();
+                    continue;
+                }
+                if seen >= OUTLINE || Instant::now() >= until {
+                    break;
+                }
+                seen += 1;
+                let child = unsafe { top.0.childAtIndex(top.1) };
+                top.1 += 1;
+                let level = (stack.len() - 1) as u8;
+                let Some(child) = child else { continue };
+                if let Some(entry) = self.entry(&child, level) {
+                    out.push(entry);
+                }
+                if level + 1 < DEEPEST {
+                    let n = count(&child);
+                    stack.push((child, 0, n));
+                }
+            }
+        });
+        out
+    }
+
+    fn entry(&self, line: &PDFOutline, level: u8) -> Option<Entry> {
+        let label = unsafe { line.label() }?;
+        // Only as much as will be shown: a title can be as long as its file.
+        let title = if label.length() > 1000 { label.substringToIndex(1000) } else { label }.to_string();
+        let to = unsafe { line.destination() }.or_else(|| {
+            let action = unsafe { line.action() }?;
+            Some(unsafe { action.downcast_ref::<PDFActionGoTo>()?.destination() })
+        })?;
+        let page = unsafe { to.page() }?;
+        let index = unsafe { self.0.indexForPage(&page) };
+        if index >= self.pages() {
+            return None;
+        }
+        // "Unspecified" is the largest number there is.
+        let p = unsafe { to.point() };
+        let y = (p.y.is_finite() && p.y.abs() < 1e6).then(|| {
+            let x = if p.x.is_finite() && p.x.abs() < 1e6 { p.x } else { 0.0 };
+            to_shown(transform(&page), Rect { x0: x, y0: p.y, x1: x, y1: p.y }).y0
+        });
+        Some(Entry { title, level, page: index + 1, y })
     }
 
     /// The page at `index` (0-based). A page PDFKit cannot load comes out empty.
