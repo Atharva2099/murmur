@@ -43,6 +43,7 @@ Keys, with a document open:
 - Option-Up and Option-Down go to the previous or next section.
 - Cmd-O opens a file, Cmd-Shift-N adds an article from a link, Cmd-Shift-H goes to the library.
 - Cmd-+, Cmd-- and Cmd-0 change the size.
+- Cmd-Shift-D switches between dark and white PDF pages when the app is dark. View > Appearance follows the Mac, or stays light or dark.
 
 Media keys and AirPods work while something is being read or is paused: play and pause, and next or previous sentence (a double or triple squeeze). Before anything has been played, and after Esc, at the end, on the library page or with no document, they are left to your other apps. Now Playing shows only "Murmur Reader", never what you are reading. If the headphones disconnect, or the Mac goes to sleep, reading pauses.
 

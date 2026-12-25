@@ -54,6 +54,9 @@ reader/src/
 ├── main.rs      app, window, menu, shortcuts, media keys
 ├── ui.rs        reading window
 ├── media.rs     media keys, AirPods, Now Playing, and noticing lost headphones
+├── theme.rs     the Starling colours, light and dark, and Charter
+├── darkpage.rs  PDF pages and their notes drawn dark
+├── pictures.rs  finds the pictures and coloured boxes of a PDF page, which keep their colours
 ├── bar.rs       playback bar, and its looks
 ├── home.rs      milestone 3: home page and book menu, and their looks
 ├── reader.rs    playback loop: play, pause, next, back, jump, unload
@@ -162,7 +165,7 @@ Pages behind a login or paywall may come through cut short: the app has no login
 
 **Looks and figures (added after the first try, to match Safari's Reader):**
 
-- The article sits on a card, in the system font, with a numbered table of contents beside it when the window is wide enough. The ticks stay.
+- The article sits on a card, in Charter, with a numbered table of contents beside it when the window is wide enough. The ticks stay.
 - Figures drawn with HTML, SVG or a canvas are photographed while the page is fetched, light and at double size, and only their caption and whole sentences are read. The page needs a window for that: it is transparent, far off screen, takes no focus or clicks, and is closed with the fetch.
 - That uses two private WebKit calls, each only if WebKit has it: one for double size, one so a hidden page still draws. Without them figures may fall back to their text.
 - A figure with tabs shows only its first tab.
@@ -173,8 +176,16 @@ Parser and contents, shown in the view made for articles.
 
 **Done when:** three real EPUBs read correctly, hostile test files are rejected or cleaned, and no network requests are made.
 
+### Looks: Starling (done)
+Colours from the icon, in light and dark: `theme.rs` has them all, and `article.css` repeats its share (a test compares the two). Charter for article text and book titles; the system font for everything else.
+
+**Dark PDF pages:** each page is drawn as usual into a bitmap, its lightness is turned round between ink and paper, and that is shown. Pictures and strongly coloured boxes are found in the page's own instructions and left alone. A scan is mapped whole; a full-page colour picture is not. Notes and form fields are drawn into the same bitmap. White mode is PDFKit's own drawing, untouched.
+
+- Known limits: transparent pictures sit on a white box; photos painted as a tiling pattern are mapped; typing into a form on a dark page is untested (switch to white pages if it misbehaves).
+- Three undocumented calls (`pageBackgroundColorHint`, `enableBackgroundImages:`, `_setDrawsBackground:`) only prevent a white flash. The app works without them.
+
 ### 6. Polish
-Do these in the order you miss them: OCR for scanned pages, Murmur's speed dial, find in EPUBs, covers, sepia and font choice, Liquid Glass, and support for Reduce Motion, Reduce Transparency and Increase Contrast.
+Do these in the order you miss them: OCR for scanned pages, Murmur's speed dial, find in EPUBs, covers, a choice of themes and fonts, Liquid Glass, and support for Reduce Motion.
 
 ## 5. Rules
 1. The app goes online only to fetch an article the user has added a link to. Nothing else makes a network request, and what is read aloud stays on the Mac.

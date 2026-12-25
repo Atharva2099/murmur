@@ -5,6 +5,7 @@
 
 use crate::bar::Pill;
 use crate::library;
+use crate::theme;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 /// Everything about how it looks and what it says. Restyle here.
 pub mod style {
     use objc2::rc::Retained;
+    use crate::theme;
     use objc2_app_kit::NSColor;
 
     // ---- Page. Sizes are in points. ----
@@ -153,39 +155,42 @@ pub mod style {
         }
     }
 
-    // ---- Colours: the system's, so they follow light, dark and increased contrast. ----
+    // ---- Colours: the theme's, which follow light, dark and increased contrast. ----
     pub fn background() -> Retained<NSColor> {
-        NSColor::windowBackgroundColor()
+        theme::ground()
     }
     pub fn card() -> Retained<NSColor> {
-        NSColor::controlBackgroundColor()
+        theme::paper()
     }
     pub fn hover() -> Retained<NSColor> {
-        NSColor::labelColor().colorWithAlphaComponent(0.08)
+        theme::dynamic(|p| p.ink, 0.08)
     }
     pub fn text() -> Retained<NSColor> {
-        NSColor::labelColor()
+        theme::ink()
+    }
+    pub fn bright() -> Retained<NSColor> {
+        theme::head()
     }
     pub fn detail() -> Retained<NSColor> {
-        NSColor::secondaryLabelColor()
+        theme::quiet()
     }
     pub fn line() -> Retained<NSColor> {
-        NSColor::separatorColor()
+        theme::line()
     }
     pub fn placeholder() -> Retained<NSColor> {
-        NSColor::labelColor().colorWithAlphaComponent(0.06)
+        theme::dynamic(|p| p.ink, 0.06)
     }
     pub fn track() -> Retained<NSColor> {
-        NSColor::labelColor().colorWithAlphaComponent(0.12)
+        theme::dynamic(|p| p.ink, 0.12)
     }
     pub fn filled() -> Retained<NSColor> {
-        NSColor::controlAccentColor()
+        theme::accent()
     }
     pub fn ring() -> Retained<NSColor> {
         NSColor::keyboardFocusIndicatorColor()
     }
     pub fn error() -> Retained<NSColor> {
-        NSColor::systemRedColor()
+        theme::error()
     }
 }
 
@@ -377,6 +382,21 @@ fn button(mtm: MainThreadMarker, title: &str, target: &AnyObject, action: Sel, l
     b
 }
 
+/// The button most likely wanted, in the theme's colours. AppKit tints a button only in the key
+/// window, and in any other draws it grey, where the theme's words would not read: so only then.
+fn primary(button: &NSButton, title: &str, key: bool) {
+    if !key {
+        button.setBezelColor(None);
+        return button.setTitle(&ns(title));
+    }
+    button.setBezelColor(Some(&theme::button()));
+    let (font, colour) = (NSFont::systemFontOfSize(NSFont::systemFontSize()), theme::button_ink());
+    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+    let values: [&AnyObject; 2] = [&font, &colour];
+    let words = unsafe { NSAttributedString::new_with_attributes(&ns(title), &NSDictionary::from_slices(&keys, &values)) };
+    button.setAttributedTitle(&words);
+}
+
 struct CardData {
     /// Its place in the order of the keyboard.
     slot: usize,
@@ -527,7 +547,8 @@ impl Card {
         let area = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(&card), None) };
         card.addTrackingArea(&area);
 
-        let title = label(mtm, if wide { style::WIDE_SIZE } else { style::BOOK_SIZE }, true, &style::text(), 2);
+        let title = label(mtm, if wide { style::WIDE_SIZE } else { style::BOOK_SIZE }, true, &style::bright(), 2);
+        title.setFont(Some(&theme::serif(if wide { style::WIDE_SIZE } else { style::BOOK_SIZE })));
         title.setStringValue(&ns(&item.title));
         let detail = label(mtm, style::DETAIL_SIZE, false, &style::detail(), 1);
         detail.setStringValue(&ns(&item.detail()));
@@ -737,7 +758,7 @@ define_class!(
                 let dashes = [style::DASH.0, style::DASH.1];
                 unsafe { path.setLineDash_count_phase(dashes.as_ptr(), 2, 0.0) };
                 path.setLineWidth(1.5);
-                NSColor::tertiaryLabelColor().setStroke();
+                style::line().setStroke();
                 path.stroke();
             }
         }
@@ -896,9 +917,9 @@ pub fn one_link(text: &str) -> Option<String> {
 
 /// The card of an article with no picture: its site and title on a colour that is the site's own.
 fn article_cover(item: &Item, at: NSRect, outline: &NSBezierPath, wide: bool) {
-    let hue = item.site.bytes().chain(item.url.bytes().take(if item.site.is_empty() { 60 } else { 0 })).fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b))) % 360;
-    // Deep enough for white to read on, in light and dark alike.
-    NSColor::colorWithHue_saturation_brightness_alpha(f64::from(hue) / 360.0, 0.42, 0.42, 1.0).setFill();
+    // The same site always gets the same one.
+    let hash = item.site.bytes().chain(item.url.bytes().take(if item.site.is_empty() { 60 } else { 0 })).fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    theme::colour(theme::COVERS[hash as usize % theme::COVERS.len()]).setFill();
     outline.fill();
     let inset = if wide { 8.0 } else { 12.0 };
     let words = |text: &str, font: Retained<NSFont>, alpha: f64, r: NSRect| {
@@ -912,9 +933,8 @@ fn article_cover(item: &Item, at: NSRect, outline: &NSBezierPath, wide: bool) {
     let (w, h) = (at.size.width - 2.0 * inset, at.size.height - 2.0 * inset);
     let size = if wide { 10.0 } else { 15.0 };
     words(&item.site.to_uppercase(), font(if wide { 7.0 } else { 9.0 }, true), 0.75, rect(at.origin.x + inset, at.origin.y + inset, w, if wide { 10.0 } else { 26.0 }));
-    let serif = NSFont::fontWithName_size(ns_string!("NewYork-Semibold"), size).or_else(|| NSFont::fontWithName_size(ns_string!("Georgia-Bold"), size));
     let top = if wide { 22.0 } else { 40.0 };
-    words(&item.title, serif.unwrap_or_else(|| font(size, true)), 1.0, rect(at.origin.x + inset, at.origin.y + top, w, (h - top + inset).max(0.0)));
+    words(&item.title, theme::serif(size), 1.0, rect(at.origin.x + inset, at.origin.y + top, w, (h - top + inset).max(0.0)));
 }
 
 impl Root {
@@ -1215,6 +1235,14 @@ impl Root {
 pub struct Home(Retained<Root>);
 
 impl Home {
+    /// The window has become the key one, or stopped being it.
+    pub fn key(&self, key: bool) {
+        if let Some(p) = self.0.ivars().parts.get() {
+            primary(&p.empty_add, style::ADD_TITLE, key);
+            primary(&p.submit, style::LINK_ADD, key);
+        }
+    }
+
     /// Over the whole of `parent`, above what is in it already.
     pub fn new(mtm: MainThreadMarker, parent: &NSView, send: Box<dyn Fn(Command)>) -> Home {
         let data = Data { linking: Default::default(), send, parts: OnceCell::new(), shown: RefCell::default(), images: RefCell::default() };
@@ -1222,7 +1250,7 @@ impl Home {
         let root: Retained<Root> = unsafe { msg_send![super(Root::alloc(mtm).set_ivars(data)), initWithFrame: frame] };
         root.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
 
-        let title = label(mtm, style::TITLE_SIZE, true, &style::text(), 1);
+        let title = label(mtm, style::TITLE_SIZE, true, &style::bright(), 1);
         title.setStringValue(&ns(style::LIBRARY));
         let search = NSSearchField::initWithFrame(NSSearchField::alloc(mtm), NSRect::ZERO);
         search.setPlaceholderString(Some(&ns(style::SEARCH_HINT)));
@@ -1269,7 +1297,8 @@ impl Home {
             t.setAlignment(NSTextAlignment::Center);
             t
         };
-        let empty = centred(style::EMPTY, style::WIDE_SIZE, true, &style::text());
+        let empty = centred(style::EMPTY, style::WIDE_SIZE, true, &style::bright());
+        empty.setFont(Some(&theme::serif(style::WIDE_SIZE)));
         let hint = centred(style::EMPTY_HINT, style::HEADING_SIZE, false, &style::detail());
         let empty_add = button(mtm, style::ADD_TITLE, &root, sel!(add:), style::ADD_TITLE);
 
@@ -1426,6 +1455,8 @@ impl TitleBar {
         book.setSymbolConfiguration(Some(&NSImageSymbolConfiguration::configurationWithPointSize_weight(9.0, unsafe { NSFontWeightSemibold })));
         let _: () = unsafe { msg_send![&*book, setLineBreakMode: 4usize] };
         let page = label(mtm, style::DETAIL_SIZE, false, &style::detail(), 1);
+        home.setContentTintColor(Some(&style::detail()));
+        book.setContentTintColor(Some(&style::bright()));
         for v in [&**home as &NSView, &book, &page] {
             view.addSubview(v);
         }
@@ -1486,6 +1517,7 @@ impl Corner {
         button.setImage(symbol(style::HOME_SYMBOL, style::LIBRARY).as_deref());
         button.setImagePosition(NSCellImagePosition::ImageLeading);
         button.setImageHugsTitle(true);
+        button.setContentTintColor(Some(&style::text()));
         button.setFrame(rect(0.0, 0.0, w, h));
         button.setToolTip(Some(&ns(style::HOME)));
         describe(&button, style::LIBRARY);

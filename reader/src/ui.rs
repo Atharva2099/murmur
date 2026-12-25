@@ -8,6 +8,7 @@ use crate::article;
 use crate::audio::{self, Player};
 use crate::bar::{self, Bar};
 use crate::cover;
+use crate::darkpage;
 use crate::fetch;
 use crate::glider::{self, Glider};
 use crate::home::{self, Corner, Home, TitleBar};
@@ -18,6 +19,7 @@ use crate::pdf::{self, Capture, Document};
 use crate::play::{self, Cmd, Engine};
 use crate::reader::{self, Book, Pos, Reader};
 use crate::sections::{self, Section};
+use crate::theme;
 use crate::voice::{self, Voice};
 use crate::web;
 use objc2::rc::{Retained, autoreleasepool};
@@ -258,6 +260,8 @@ pub struct Shot {
     pub size: (f64, f64),
     pub dark: bool,
     pub light: bool,
+    /// Dark PDF pages switched off.
+    pub white: bool,
     pub out: PathBuf,
     /// For the hidden `play` command.
     pub play: Option<Play>,
@@ -451,6 +455,9 @@ struct Ui {
     media: Cell<media::Playback>,
     outputs: RefCell<media::Outputs>,
     quitting: Cell<bool>,
+    /// Whether dark appearance has dark pages, and which of APPEARANCES is chosen.
+    dark_pages: Cell<bool>,
+    appearance: Cell<usize>,
     /// The article about to be shown again that was being read aloud.
     replay: RefCell<Option<String>>,
     fetching: RefCell<Option<String>>,
@@ -840,6 +847,14 @@ define_class!(
         fn stop_reading(&self, _sender: Option<&AnyObject>) {
             ui().inspect(|u| u.stop());
         }
+        #[unsafe(method(darkPages:))]
+        fn dark_pages(&self, _sender: Option<&AnyObject>) {
+            ui().inspect(|u| u.toggle_dark_pages());
+        }
+        #[unsafe(method(chooseAppearance:))]
+        fn choose_appearance(&self, sender: &NSMenuItem) {
+            ui().inspect(|u| u.set_appearance(sender.tag().max(0) as usize));
+        }
         // A disabled item leaves its key to whatever is being typed into.
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, item: &NSMenuItem) -> Bool {
@@ -847,6 +862,13 @@ define_class!(
             let ours = item.action().is_some_and(|a| playback.contains(&a));
             if item.action() == Some(sel!(sectionClicks:)) {
                 item.setState(if ui().is_some_and(|u| u.clicks_on()) { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+            let state = |on| if on { NSControlStateValueOn } else { NSControlStateValueOff };
+            if item.action() == Some(sel!(darkPages:)) {
+                item.setState(state(ui().is_some_and(|u| u.dark_pages.get())));
+            }
+            if item.action() == Some(sel!(chooseAppearance:)) {
+                item.setState(state(ui().is_some_and(|u| u.appearance.get() as isize == item.tag())));
             }
             if item.action().is_some_and(|a| a == sel!(previousSection:) || a == sel!(nextSection:)) {
                 return Bool::new(ui().is_some_and(|u| u.keys_are_ours() && u.has_sections()));
@@ -878,6 +900,16 @@ define_class!(
                 u.title();
                 u.kick();
                 u.follow_section();
+            }
+        }
+        /// A widget was clicked, or a field left.
+        #[unsafe(method(formed:))]
+        fn formed(&self, note: &NSNotification) {
+            if let Some(u) = ui() {
+                let from = note.object();
+                if from.as_deref().and_then(|o| o.downcast_ref::<NSView>()).is_some_and(|v| v.isDescendantOf(&u.view)) {
+                    u.form_changed();
+                }
             }
         }
         #[unsafe(method(moved:))]
@@ -963,7 +995,14 @@ define_class!(
         }
         #[unsafe(method(windowDidBecomeKey:))]
         fn keyed(&self, _note: &NSNotification) {
-            ui().inspect(|u| u.keyed.set(NSProcessInfo::processInfo().systemUptime()));
+            ui().inspect(|u| {
+                u.keyed.set(NSProcessInfo::processInfo().systemUptime());
+                u.home.key(true);
+            });
+        }
+        #[unsafe(method(windowDidResignKey:))]
+        fn unkeyed(&self, _note: &NSNotification) {
+            ui().inspect(|u| u.home.key(false));
         }
         #[unsafe(method(windowDidResize:))]
         fn resized(&self, _note: &NSNotification) {
@@ -1013,23 +1052,128 @@ fn new_overlay(mtm: MainThreadMarker, page: &PDFPage) -> Option<Retained<NSView>
     let index = unsafe { doc.raw().indexForPage(page) };
     let this = Overlay::alloc(mtm).set_ivars(index);
     let overlay: Retained<Overlay> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
-    multiply(&overlay);
+    blend(&overlay, darkpage::dark());
     let mut s = u.state.borrow_mut();
     s.overlays.retain(|o| o.window().is_some());
     s.overlays.push(overlay.clone());
     Some(Retained::into_super(overlay))
 }
 
-/// Mixes the overlay into the page under it as a highlighter does: white takes the colour and
-/// black stays black.
-fn multiply(overlay: &NSView) {
+/// Mixes the overlay into the page under it as a highlighter does. On white, white takes the colour
+/// and black stays black; on a dark page, the paper takes it and the light ink stays light.
+fn blend(overlay: &NSView, dark: bool) {
     overlay.setWantsLayer(true);
     // Core Animation's own way, without linking QuartzCore.
     let layer: Option<Retained<AnyObject>> = unsafe { msg_send![overlay, layer] };
     if let Some(layer) = layer {
-        let filter = NSString::from_str("multiplyBlendMode");
+        let filter = NSString::from_str(if dark { "lightenBlendMode" } else { "multiplyBlendMode" });
         let _: () = unsafe { msg_send![&*layer, setCompositingFilter: &*filter] };
     }
+}
+
+define_class!(
+    // SAFETY: PDFView may be subclassed, and this has no Drop.
+    #[unsafe(super(PDFView))]
+    #[thread_kind = MainThreadOnly]
+    struct PageView;
+
+    impl PageView {
+        // The Mac's appearance, or ours, has changed.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appeared(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            // Once AppKit is done telling everyone.
+            on_main(|| {
+                ui().inspect(|u| u.repaint_pages());
+            });
+        }
+    }
+);
+
+fn is_dark(view: &NSView) -> bool {
+    let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+    view.effectiveAppearance().bestMatchFromAppearancesWithNames(&names).is_some_and(|n| unsafe { &*n == NSAppearanceNameDarkAqua })
+}
+
+/// The appearances of View > Appearance, as stored.
+const APPEARANCES: [&str; 3] = ["match", "light", "dark"];
+
+/// Which of APPEARANCES is stored: Match Mac if nothing is, or something not known.
+fn stored_appearance(stored: Option<&str>) -> usize {
+    stored.and_then(|a| APPEARANCES.iter().position(|n| *n == a)).unwrap_or(0)
+}
+
+/// Dark pages are on unless switched off, which a stored number of 0 (or a "no") says; anything
+/// else that may have got there leaves them on.
+fn stored_dark_pages(stored: Option<&str>) -> bool {
+    !stored.is_some_and(|v| ["0", "no", "false"].iter().any(|no| v.eq_ignore_ascii_case(no)))
+}
+
+/// Gives an open field editor under `view` black words on white, as on the paper it was made for:
+/// over a dark page they could not be read. Says whether there was one.
+fn light_editor(view: &NSView) -> bool {
+    let is = |v: &NSView, name: &std::ffi::CStr| objc2::runtime::AnyClass::get(name).is_some_and(|c| v.isKindOfClass(c));
+    let mut found = false;
+    for v in view.subviews() {
+        if (is(&v, c"NSText") || is(&v, c"NSTextField")) && unsafe { msg_send![&*v, isEditable] } {
+            unsafe {
+                let _: () = msg_send![&*v, setDrawsBackground: true];
+                let _: () = msg_send![&*v, setBackgroundColor: &*NSColor::whiteColor()];
+                let _: () = msg_send![&*v, setTextColor: &*NSColor::blackColor()];
+            }
+            found = true;
+        }
+        found |= light_editor(&v);
+    }
+    found
+}
+
+fn appearance(which: usize) -> Option<Retained<NSAppearance>> {
+    let name = unsafe { [None, Some(NSAppearanceNameAqua), Some(NSAppearanceNameDarkAqua)] };
+    name.get(which).copied().flatten().and_then(NSAppearance::appearanceNamed)
+}
+
+/// Draws one page into a PNG at 2x, as the view would, and says how long it takes, white and dark.
+pub fn page_picture(file: &Path, number: usize, out: &Path, dark: bool) -> Result<(), String> {
+    let doc = Document::load(file)?;
+    darkpage::attach(doc.raw());
+    let page = doc.page(number.saturating_sub(1)).ok_or("no such page")?;
+    let size = unsafe { page.boundsForBox(PDFDisplayBox::CropBox) }.size;
+    let turned = unsafe { page.rotation() }.rem_euclid(180) == 90;
+    let (w, h) = if turned { (size.height, size.width) } else { (size.width, size.height) };
+    let (pw, ph) = ((w * 2.0).round().clamp(1.0, 8000.0), (h * 2.0).round().clamp(1.0, 8000.0));
+    let context = darkpage::bitmap(pw as usize, ph as usize);
+    if context.is_null() {
+        return Err("cannot make the picture".into());
+    }
+    unsafe { darkpage::CGContextScaleCTM(context, 2.0, 2.0) };
+    let time = |dark| {
+        darkpage::set_dark(dark);
+        let mut times: Vec<f64> = (0..5).map(|_| {
+            unsafe {
+                darkpage::CGContextSetRGBFillColor(context, 1.0, 1.0, 1.0, 1.0);
+                darkpage::CGContextFillRect(context, NSRect::new(NSPoint::ZERO, NSSize::new(w, h)));
+            }
+            let start = Instant::now();
+            autoreleasepool(|_| {
+                let _: () = unsafe { msg_send![&*page, drawWithBox: PDFDisplayBox::CropBox, toContext: context] };
+            });
+            start.elapsed().as_secs_f64() * 1000.0
+        }).collect();
+        times.sort_by(f64::total_cmp);
+        times[2]
+    };
+    // Once first, so that neither pays for fonts and images read for the first time.
+    time(false);
+    let (white, black) = (time(false), time(true));
+    eprintln!("{pw}x{ph}: white {white:.2} ms, dark {black:.2} ms");
+    time(dark);
+    let done = unsafe {
+        let image = darkpage::CGBitmapContextCreateImage(context);
+        darkpage::CGContextRelease(context);
+        !image.is_null() && cover::write_png(image, out)
+    };
+    if done { Ok(()) } else { Err("cannot write the picture".into()) }
 }
 
 // ---- Behaviour ----
@@ -1253,6 +1397,8 @@ impl Ui {
             Ok(d) => d,
             Err(e) => return fail(e),
         };
+        // Before any page is made.
+        darkpage::attach(doc.raw());
         let spare = Document::load(path).ok();
         let locked = doc.locked();
         if locked && !self.unlock(&doc, spare.as_ref(), &name) {
@@ -1284,6 +1430,8 @@ impl Ui {
         }
         self.window.setTitle(&NSString::from_str(&name));
         self.show_reading();
+        // Set before the pages are first drawn.
+        self.repaint_pages();
         unsafe {
             self.view.setDocument(Some(doc.raw()));
             self.view.setAutoScales(true);
@@ -2459,8 +2607,8 @@ impl Ui {
             }
         }
         // Multiplied into the page, so it can be solid.
-        let (red, green, blue, alpha) = bar::style::HIGHLIGHT;
-        NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, alpha).setFill();
+        let palette = if darkpage::dark() { &theme::DARK } else { &theme::LIGHT };
+        theme::colour(palette.mark).setFill();
         path.fill();
     }
 
@@ -3075,6 +3223,106 @@ impl Ui {
         self.set_sections(made);
         self.state.borrow_mut().sectioned = true;
         self.update_bar();
+    }
+
+    /// Brings the pages, the ground round them and the highlight to the mode now wanted.
+    fn repaint_pages(&self) {
+        let night = is_dark(&self.view);
+        let ground = theme::colour(theme::pick(night, false).ground);
+        // The notice's edge is a layer's, which follows no appearance by itself.
+        self.notice.setWantsLayer(true);
+        let edge: *const darkpage::CgColour = unsafe { msg_send![&*theme::colour(theme::DARK.edge), CGColor] };
+        let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*self.notice, layer] };
+        if let Some(layer) = layer {
+            let _: () = unsafe { msg_send![&*layer, setBorderColor: edge] };
+            let _: () = unsafe { msg_send![&*layer, setBorderWidth: if night { 1.0f64 } else { 0.0 }] };
+        }
+        unsafe { self.view.setBackgroundColor(&ground) };
+        if !darkpage::set_dark(darkpage::wanted(self.dark_pages.get(), night)) {
+            return;
+        }
+        let start = Instant::now();
+        self.redraw_pages();
+        let overlays = self.state.borrow().overlays.clone();
+        for o in overlays {
+            blend(&o, darkpage::dark());
+            o.setNeedsDisplay(true);
+        }
+        self.quick_pages(!darkpage::dark());
+        self.log(&format!("pages {}", if darkpage::dark() { "dark" } else { "white" }));
+        timing("repaint", Some(start));
+    }
+
+    /// PDFKit's quick pictures of pages, shown until the tiles come, are drawn by another road than
+    /// ours and so are white: dark pages do without them. There is no public way to say so.
+    fn quick_pages(&self, on: bool) {
+        if self.view.respondsToSelector(sel!(enableBackgroundImages:)) {
+            let _: () = unsafe { msg_send![&*self.view, enableBackgroundImages: on] };
+        }
+    }
+
+    /// Draws every page's tiles afresh.
+    fn redraw_pages(&self) {
+        // PDFKit keeps the tiles it has drawn. Laying the pages out again is what drops them all
+        // (switching the page breaks left some behind), with the place and zoom left as they are.
+        if self.state.borrow().doc.is_some() {
+            unsafe {
+                let shown = self.view.displayBox();
+                self.view.setDisplayBox(PDFDisplayBox::MediaBox);
+                self.view.setDisplayBox(shown);
+            }
+        }
+        // PDFKit's own layers of notes are made or taken away only when told the notes changed.
+        let doc = self.state.borrow().doc.clone();
+        if let Some(doc) = doc {
+            for page in (0..doc.pages()).filter_map(|i| doc.page(i)) {
+                unsafe {
+                    page.setDisplaysAnnotations(false);
+                    page.setDisplaysAnnotations(true);
+                    self.view.annotationsChangedOnPage(&page);
+                }
+            }
+        }
+    }
+
+    /// Dark pages have their notes in the tiles, so a form's new value shows only once they are
+    /// drawn again: once, on the next turn of the run loop, however many notices ask.
+    fn form_changed(&self) {
+        thread_local!(static ASKED: Cell<bool> = const { Cell::new(false) });
+        if darkpage::dark() && !ASKED.replace(true) {
+            on_main(|| {
+                ASKED.set(false);
+                if let Some(u) = ui() {
+                    // A field being typed into is left alone until it is done with: drawing the
+                    // pages again would end the editing.
+                    if !light_editor(&u.view) && darkpage::dark() {
+                        u.redraw_pages();
+                        u.log("pages redrawn for a form");
+                    }
+                }
+            });
+        }
+    }
+
+    fn toggle_dark_pages(&self) {
+        let on = !self.dark_pages.get();
+        self.dark_pages.set(on);
+        // A test run leaves the user's settings alone.
+        if self.shot.is_none() {
+            NSUserDefaults::standardUserDefaults().setBool_forKey(on, ns_string!("darkPages"));
+        }
+        self.repaint_pages();
+    }
+
+    fn set_appearance(&self, which: usize) {
+        self.appearance.set(which);
+        if self.shot.is_none() {
+            if let Some(name) = APPEARANCES.get(which) {
+                unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&NSString::from_str(name)), ns_string!("appearance")) };
+            }
+        }
+        NSApplication::sharedApplication(self.window.mtm()).setAppearance(appearance(which).as_deref());
+        self.repaint_pages();
     }
 
     fn has_sections(&self) -> bool {
@@ -3736,6 +3984,18 @@ impl Ui {
                 println!("picture {}: {}", out.display(), taken || self.drawn_picture(&out).is_some());
             }
             'u' => self.wheel(),
+            // A form's first field given a value, as if typed, and the click on it reported. No
+            // real click reaches a widget while the test window is not the key one.
+            '!' => {
+                let page = unsafe { self.view.currentPage() };
+                let field = page.and_then(|p| unsafe { p.annotations() }.iter().find(|a| unsafe { a.r#type() }.is_some_and(|t| t.to_string() == "Widget")));
+                if let Some(field) = field {
+                    unsafe {
+                        let _: () = msg_send![&*field, setWidgetStringValue: &*NSString::from_str(arg)];
+                        NSNotificationCenter::defaultCenter().postNotificationName_object(PDFViewAnnotationHitNotification, Some(&self.view));
+                    }
+                }
+            }
             'b' => self.command(bar::Command::Follow),
             // A double click in the blank left margin.
             'm' => {
@@ -3850,6 +4110,8 @@ impl Ui {
             'F' => self.set_full(!self.full.get()),
             'L' => self.glider.leave(),
             'T' => self.toggle_clicks(),
+            'Y' => self.toggle_dark_pages(),
+            'E' => self.set_appearance(if is_dark(&self.view) { 1 } else { 2 }),
             'I' => self.log(&self.glider.describe()),
             '%' => match arg {
                 "lost" => self.interrupted("the output device went"),
@@ -4248,6 +4510,22 @@ fn menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     item(&m, "Zoom Out", sel!(zoomOut:), "-", Some(target));
     item(&m, "Actual Size", sel!(actualSize:), "0", Some(target));
     item(&m, "Zoom to Fit", sel!(zoomToFit:), "9", Some(target));
+    line(&m);
+    item(&m, "Dark PDF Pages", sel!(darkPages:), "d", Some(target));
+    if let Some(i) = m.itemWithTitle(ns_string!("Dark PDF Pages")) {
+        i.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    }
+    let looks = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Appearance"));
+    for (tag, title) in ["Match Mac", "Light", "Dark"].into_iter().enumerate() {
+        item(&looks, title, sel!(chooseAppearance:), "", Some(target));
+        if let Some(i) = looks.itemWithTitle(&NSString::from_str(title)) {
+            i.setTag(tag as isize);
+        }
+    }
+    let holder = NSMenuItem::new(mtm);
+    holder.setTitle(ns_string!("Appearance"));
+    holder.setSubmenu(Some(&looks));
+    m.addItem(&holder);
     let m = sub("Playback");
     let key = |title: &str, action: Sel, key: &str| {
         item(&m, title, action, key, Some(target));
@@ -4286,18 +4564,23 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     let window: Retained<Window> = unsafe { msg_send![Window::alloc(mtm), initWithContentRect: frame, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false] };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(NAME));
+    // Under the title bar and whatever has yet to draw, so that nothing flashes light in the dark.
+    window.setBackgroundColor(Some(&theme::ground()));
+    // So that the title bar is that colour too, and not the system's grey. Its height is the same.
+    window.setTitlebarAppearsTransparent(true);
     window.setContentMinSize(NSSize::new(360.0, 300.0));
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     window.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }, unsafe { NSPasteboardTypeURL }]));
 
     let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
     let fill = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
-    let view: Retained<PDFView> = unsafe { msg_send![PDFView::alloc(mtm), initWithFrame: frame] };
+    let view: Retained<PageView> = unsafe { msg_send![PageView::alloc(mtm), initWithFrame: frame] };
+    let view = Retained::into_super(view);
     view.setAutoresizingMask(fill);
     unsafe {
         view.setPageOverlayViewProvider(Some(ProtocolObject::from_ref(&*target)));
         view.setDisplayMode(PDFDisplayMode::SinglePageContinuous);
-        view.setBackgroundColor(&NSColor::underPageBackgroundColor());
+        view.setBackgroundColor(&theme::ground());
         // Dropped files are the window's to open.
         view.setAcceptsDraggedFiles(false);
     }
@@ -4311,7 +4594,8 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     notice.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxXMargin | NSAutoresizingMaskOptions::ViewMinYMargin);
     notice.setAlignment(NSTextAlignment::Center);
     notice.setDrawsBackground(true);
-    notice.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+    notice.setBackgroundColor(Some(&theme::dynamic(|p| p.raised, 1.0)));
+    notice.setTextColor(Some(&theme::ink()));
     notice.setHidden(true);
     content.addSubview(&notice);
     window.setContentView(Some(&content));
@@ -4319,6 +4603,14 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     let center = NSNotificationCenter::defaultCenter();
     for name in unsafe { [PDFViewPageChangedNotification, PDFViewScaleChangedNotification] } {
         unsafe { center.addObserver_selector_name_object(&target, sel!(moved:), Some(name), Some(&view)) };
+    }
+    // Forms: a click on a widget of this view, and the end of editing anywhere (the handler keeps
+    // to the view's own subviews).
+    unsafe {
+        center.addObserver_selector_name_object(&target, sel!(formed:), Some(PDFViewAnnotationHitNotification), Some(&view));
+        for name in [NSControlTextDidEndEditingNotification, NSTextDidEndEditingNotification] {
+            center.addObserver_selector_name_object(&target, sel!(formed:), Some(name), None);
+        }
     }
     let defaults = NSUserDefaults::standardUserDefaults();
     let voices = voice::voices();
@@ -4373,6 +4665,17 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     let covers = library.clone().map(cover_thread);
     let jobs = library.clone().zip(covers.clone()).map(|(l, c)| import_thread(l, c));
     Rc::new(Ui {
+        dark_pages: Cell::new(match &shot {
+            Some(s) => !s.white,
+            None => stored_dark_pages(defaults.objectForKey(ns_string!("darkPages")).map(|v| {
+                let text: Retained<NSString> = unsafe { msg_send![&*v, description] };
+                text.to_string()
+            }).as_deref()),
+        }),
+        appearance: Cell::new(match &shot {
+            Some(s) => if s.dark { 2 } else { usize::from(s.light) },
+            None => stored_appearance(defaults.stringForKey(ns_string!("appearance")).map(|a| a.to_string()).as_deref()),
+        }),
         size: Cell::new(Some(defaults.doubleForKey(ns_string!("articleSize"))).filter(|s| SIZES.contains(s)).unwrap_or(SIZE)), was_open: RefCell::default(), fetch: RefCell::default(), links: RefCell::default(), replay: RefCell::default(), media: Cell::default(), outputs: RefCell::new(media::Outputs::new(media::outputs().0)), quitting: Cell::new(false), fetching: RefCell::default(),
         editor, library, jobs, covers, home, titlebar, corner, full: Cell::new(false), at_home: Cell::new(true), books: RefCell::default(), waiting: Cell::new(0), round: Cell::new(0),
         ticket: Cell::new(0), adding: RefCell::default(), error: RefCell::default(), tried: RefCell::default(), written: RefCell::default(),
@@ -4441,16 +4744,9 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
     // A picture can be taken without coming to the front.
     let policy = if shot.is_some() { NSApplicationActivationPolicy::Accessory } else { NSApplicationActivationPolicy::Regular };
     app.setActivationPolicy(policy);
-    let dark = shot.as_ref().is_some_and(|s| s.dark);
-    let light = shot.as_ref().is_some_and(|s| s.light);
     let shooting = shot.is_some();
     let u = build(mtm, shot);
-    if dark {
-        app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    }
-    if light {
-        app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).as_deref());
-    }
+    app.setAppearance(appearance(u.appearance.get()).as_deref());
     app.setDelegate(Some(ProtocolObject::from_ref(&*u.target)));
     quit_on_term();
     menus(mtm, &app, &u.target);
@@ -4481,6 +4777,7 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
     }
     u.refresh();
     u.home.take_keys();
+    u.repaint_pages();
     unsafe { u.target.performSelector_withObject_afterDelay(sel!(shown), None, 0.0) };
     match file {
         Some(f) => u.open(&f),
@@ -4513,6 +4810,14 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unset_or_unknown_settings_are_match_mac_and_dark_pages_on() {
+        use super::{stored_appearance, stored_dark_pages};
+        assert_eq!([None, Some(""), Some("purple"), Some("light"), Some("dark")].map(stored_appearance), [0, 0, 0, 1, 2]);
+        assert!([None, Some("1"), Some("purple"), Some("")].into_iter().all(stored_dark_pages));
+        assert!(![Some("0"), Some("NO")].into_iter().any(stored_dark_pages));
+    }
+
     #[test]
     fn reading_goes_on_only_in_the_article_it_was_noted_for() {
         assert!(super::replays(Some("a"), Some("a")));

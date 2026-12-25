@@ -3,6 +3,7 @@
 //! it decides nothing about the document. All of its looks and its sound are at the top.
 
 use crate::sections::{Column, notches, scrolled_to};
+use crate::theme;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, class, define_class, msg_send, sel};
@@ -16,6 +17,7 @@ use std::time::Duration;
 /// Everything about how it looks and feels. Restyle here.
 pub mod style {
     use objc2::rc::Retained;
+    use crate::theme;
     use objc2_app_kit::NSColor;
 
     // ---- The column. Sizes are in points. ----
@@ -76,33 +78,27 @@ pub mod style {
 
     // ---- Colours ----
     pub fn tick() -> Retained<NSColor> {
-        NSColor::labelColor().colorWithAlphaComponent(0.4)
+        theme::dynamic(|p| p.ink, 0.4)
     }
-    pub fn tick_now() -> Retained<NSColor> {
-        NSColor::labelColor()
+    /// Where you are, on the ticks and as the dot in the list.
+    pub fn current() -> Retained<NSColor> {
+        theme::accent()
     }
-    // With the list open, green is where you are, as in the list, and the pointed one is bright.
     pub fn tick_pointed() -> Retained<NSColor> {
-        NSColor::labelColor()
+        theme::head()
     }
-    // The names' colours must be ones that follow light and dark by themselves: a colour mixed
-    // here would keep whichever was in force when it was made.
-    /// The current section's name and dot: a deeper green on a light background.
-    pub fn current(dark: bool) -> Retained<NSColor> {
-        if dark { NSColor::systemGreenColor() } else { NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.53, 0.24, 1.0) }
-    }
-    /// The other names, and the pointed one.
+    /// The other names, the current one and the pointed one. The accent is never small words.
     pub fn other() -> Retained<NSColor> {
-        NSColor::secondaryLabelColor()
+        theme::quiet()
     }
     pub fn pointed() -> Retained<NSColor> {
-        NSColor::labelColor()
+        theme::head()
     }
     pub fn pointed_row() -> Retained<NSColor> {
-        NSColor::labelColor().colorWithAlphaComponent(0.11)
+        theme::dynamic(|p| p.ink, 0.11)
     }
     pub fn border() -> Retained<NSColor> {
-        NSColor::labelColor().colorWithAlphaComponent(0.14)
+        theme::line()
     }
 }
 
@@ -423,7 +419,7 @@ impl Core {
         let levels: Vec<u8> = items.iter().map(|i| i.level).collect();
         let open = self.open.get();
         let strip = rect((bounds.size.width - STRIP) / 2.0, 0.0, STRIP, bounds.size.height);
-        fill(&NSColor::textBackgroundColor().colorWithAlphaComponent(STRIP_WASH), strip, STRIP / 2.0);
+        fill(&theme::dynamic(|p| p.raised, STRIP_WASH), strip, STRIP / 2.0);
         let (now, pointed) = (self.current.get(), self.pointed.get().filter(|_| open));
         let mut drawn = column.drawn(&levels, now, pointed);
         // The two that stand out go on top of their neighbours.
@@ -431,7 +427,7 @@ impl Core {
         for i in drawn {
             let long = if levels[i] == 0 { LONG } else { SHORT } + if Some(i) == pointed { LONGER } else { 0.0 };
             let (colour, thick) = if Some(i) == now {
-                (if open { current(self.dark()) } else { tick_now() }, TICK_NOW)
+                (current(), TICK_NOW)
             } else if Some(i) == pointed {
                 (tick_pointed(), TICK_NOW)
             } else {
@@ -446,7 +442,7 @@ impl Core {
     fn draw_list(&self, bounds: NSRect) {
         use style::*;
         let solid = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
-        let back = if solid { NSColor::windowBackgroundColor() } else { NSColor::textBackgroundColor().colorWithAlphaComponent(WASH) };
+        let back = theme::dynamic(|p| p.raised, if solid { 1.0 } else { WASH });
         fill(&back, bounds, RADIUS);
         let (first, fits, items) = (self.first.get(), self.fits.get(), self.items());
         for (row, i) in (first..items.len().min(first + fits)).enumerate() {
@@ -456,18 +452,12 @@ impl Core {
             }
             if Some(i) == self.current.get() {
                 let x = INSET + f64::from(items[i].level) * INDENT - DOT - 6.0;
-                fill(&current(self.dark()), rect(x, y + (ROW - DOT) / 2.0, DOT, DOT), DOT / 2.0);
+                fill(&current(), rect(x, y + (ROW - DOT) / 2.0, DOT, DOT), DOT / 2.0);
             }
         }
         border().setStroke();
         let line = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(0.5, 0.5, bounds.size.width - 1.0, bounds.size.height - 1.0), RADIUS - 0.5, RADIUS - 0.5);
         line.stroke();
-    }
-
-    fn dark(&self) -> bool {
-        let Some(v) = self.views.get() else { return false };
-        let appearance: Retained<NSAppearance> = unsafe { msg_send![&*v.list, effectiveAppearance] };
-        appearance.name().to_string().contains("Dark")
     }
 
     /// Puts the names on the rows now in view.
@@ -481,9 +471,7 @@ impl Core {
                 continue;
             };
             let i = first + row;
-            let colour = if Some(i) == self.current.get() {
-                current(self.dark())
-            } else if Some(i) == self.pointed.get() {
+            let colour = if Some(i) == self.current.get() || Some(i) == self.pointed.get() {
                 pointed()
             } else {
                 other()

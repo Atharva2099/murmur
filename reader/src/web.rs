@@ -6,7 +6,7 @@
 use crate::article;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_web_kit::*;
@@ -239,6 +239,12 @@ impl Web {
             msg_send![super(PageView::alloc(mtm).set_ivars(hidden)), initWithFrame: below.frame(), configuration: &*config]
         };
         view.setAutoresizingMask(below.autoresizingMask());
+        // Until its page is drawn it lets the window's ground show, where it would be white.
+        // WebKit has no public way to say so on a Mac.
+        let draws = sel!(_setDrawsBackground:);
+        if view.respondsToSelector(draws) {
+            let _: () = unsafe { msg_send![&*view, _setDrawsBackground: false] };
+        }
         // A test run's window is behind everything, where WebKit would not bother to draw.
         if hidden {
             let _: () = unsafe { msg_send![&*view, _setWindowOcclusionDetectionEnabled: false] };

@@ -177,7 +177,7 @@ pub fn render(path: &Path, to: &Path) -> bool {
 }
 
 /// Written beside, then renamed, so that half a picture is never read. Releases the image.
-unsafe fn write_png(image: Ref, to: &Path) -> bool {
+pub(crate) unsafe fn write_png(image: Ref, to: &Path) -> bool {
     unsafe {
         let temporary = to.with_extension("tmp");
         let done = url(&temporary).is_some_and(|out| {

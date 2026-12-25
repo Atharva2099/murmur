@@ -9,6 +9,7 @@ mod web;
 mod audio;
 mod bar;
 mod cover;
+mod darkpage;
 mod fetch;
 mod glider;
 mod home;
@@ -16,11 +17,13 @@ mod layout;
 mod library;
 mod media;
 mod pdf;
+mod pictures;
 mod play;
 mod reader;
 mod sections;
 #[allow(dead_code)]
 mod text;
+mod theme;
 mod ui;
 mod voice;
 
@@ -264,13 +267,13 @@ fn article_command(args: &[std::ffi::OsString]) -> Result<(), String> {
     Ok(())
 }
 
-/// `shot <file> --page N [--sentence K] [--size WxH] [--zoom F] [--click] [--at x,y] [--keys rrl] [--dark] out.png`:
-/// for checking the window's drawing and clicks. Not for users, so not in the usage line.
+/// `shot <file> --page N [--sentence K] [--size WxH] [--zoom F] [--click] [--at x,y] [--keys rrl] [--dark] [--white] out.png`:
+/// for checking the window's drawing and clicks (`--white`: dark PDF pages off). Not for users, so not in the usage line.
 /// With no file, the home page is pictured; `--search words`, `--focus N` and `--exercise` are for
 /// it, and `--menu` also pictures the book menu. `shot`, `play` and `add` use a library only if
 /// `MURMUR_READER_DATA` names one.
 fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
-    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, out: PathBuf::new(), play: None, search: String::new(), focus: None, menu: false, exercise: false, bottom: false, resize: vec![], drop: vec![] };
+    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, white: false, out: PathBuf::new(), play: None, search: String::new(), focus: None, menu: false, exercise: false, bottom: false, resize: vec![], drop: vec![] };
     let mut files = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -291,6 +294,7 @@ fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
             }
             Some("--dark") => out.dark = true,
             Some("--light") => out.light = true,
+            Some("--white") => out.white = true,
             Some("--search") => out.search = value()?.into(),
             Some("--focus") => out.focus = Some(value()?.parse().ok()?),
             Some("--menu") => out.menu = true,
@@ -402,6 +406,17 @@ fn main() {
         Some("sections") if raw.len() == 2 => {
             let mut to = std::io::BufWriter::new(std::io::stdout().lock());
             if let Err(e) = list_sections(raw[1].as_ref(), &mut to) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // One page as our page class draws it, with no window: `page-png file N out.png [--white]`. The
+        // window adds PDFKit's own layers over that (selection, links), so it is no proof of those.
+        Some("page-png") if raw.len() >= 4 => {
+            let white = raw.get(4).is_some_and(|a| a == "--white");
+            let page = raw[2].to_str().and_then(|n| n.parse().ok()).unwrap_or(1);
+            if let Err(e) = ui::page_picture(raw[1].as_ref(), page, raw[3].as_ref(), !white) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }

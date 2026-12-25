@@ -2,6 +2,7 @@
 //! it, and room in it for a short message. It shows what it is told and sends back what was asked
 //! for; it decides nothing. All of its looks are in the block below.
 
+use crate::theme;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -53,9 +54,7 @@ pub mod style {
     pub const PLAY_SIZE: f64 = 18.0;
     pub const TEXT_SIZE: f64 = 12.0;
 
-    // Colours, as sRGB red, green, blue, alpha.
-    /// The tint on the sentence being read, multiplied into the page.
-    pub const HIGHLIGHT: (f64, f64, f64, f64) = (1.0, 0.91, 0.42, 1.0);
+    // Colours are theme.rs's.
     /// How much of the text background is washed over the blur, so the bar reads over any page.
     pub const WASH: f64 = 0.88;
 
@@ -149,10 +148,11 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw(&self, _dirty: NSRect) {
             let solid = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
-            let colour = if solid { NSColor::windowBackgroundColor() } else { NSColor::textBackgroundColor().colorWithAlphaComponent(style::WASH) };
+            let colour = theme::dynamic(|p| p.raised, if solid { 1.0 } else { style::WASH });
             colour.setFill();
             let r = *self.ivars();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), r, r).fill();
+            theme::outline(self, self.bounds(), r);
         }
 
         // A click between the controls stops here, not at the page.
@@ -310,9 +310,19 @@ impl Bar {
         let speed = menu(mtm, &actions, sel!(speed:), &titles, "Speed");
         let voice = menu(mtm, &actions, sel!(voice:), voices, "Voice");
         let position = text(mtm);
-        position.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        position.setTextColor(Some(&theme::quiet()));
+        for b in [&back, &next] {
+            b.setContentTintColor(Some(&theme::ink()));
+        }
+        // Only the symbol takes the button's colour: no circle round it. On light paper the
+        // accent is too faint for it, and the light button's colour is the dark one anyway.
+        play.setContentTintColor(Some(&theme::button()));
+        for m in [&speed, &voice] {
+            m.setContentTintColor(Some(&theme::ink()));
+        }
         let note = text(mtm);
         note.setMaximumNumberOfLines(2);
+        note.setTextColor(Some(&theme::ink()));
         let cell: Option<Retained<AnyObject>> = unsafe { msg_send![&*note, cell] };
         if let Some(c) = cell {
             let _: () = unsafe { msg_send![&*c, setWraps: true] };
@@ -330,6 +340,7 @@ impl Bar {
         again.setImage(symbol(style::FOLLOW_SYMBOL, style::FOLLOW_TITLE).as_deref());
         again.setImagePosition(NSCellImagePosition::ImageLeading);
         again.setImageHugsTitle(true);
+        again.setContentTintColor(Some(&theme::ink()));
         again.setFrame(rect(0.0, 0.0, w, h));
         describe(&again, "Scroll back to the sentence being read");
         follow.content.addSubview(&again);
