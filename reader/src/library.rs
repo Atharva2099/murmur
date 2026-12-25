@@ -4,6 +4,7 @@
 //! Every change reads the index afresh under a lock, changes that, and writes it back whole, so two
 //! copies of the app do not undo each other.
 
+use crate::article::{self, Article};
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -23,8 +24,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const VERSION: u64 = 1;
 /// The most of a sentence kept to find the place again.
 pub const SNIPPET: usize = 80;
-/// The kinds of file taken in. EPUB joins this when it can be read.
-pub const EXTENSIONS: [&str; 1] = ["pdf"];
+/// The kinds of book kept. A PDF is a file and an article a folder. EPUB joins this when it can
+/// be read.
+pub const EXTENSIONS: [&str; 2] = ["pdf", ARTICLE];
+pub const ARTICLE: &str = "article";
+/// The most of an article.json that is read.
+const ARTICLE_MOST: u64 = 40 << 20;
 /// Leftovers of an import this old are cleared away.
 const STALE: Duration = Duration::from_secs(3600);
 
@@ -43,6 +48,8 @@ pub struct Saved {
     /// UTF-16 offset in the page's text.
     pub at: usize,
     pub snippet: String,
+    /// An article scrolled to here with nothing marked: it is scrolled back to, not marked.
+    pub looked: bool,
 }
 
 pub fn snippet(sentence: &str) -> String {
@@ -145,6 +152,10 @@ pub struct Book {
     pub position: Option<Saved>,
     pub progress: f64,
     pub missing: bool,
+    /// An article's address, site and minutes of listening; empty and 0 for a file.
+    pub url: String,
+    pub site: String,
+    pub minutes: usize,
 }
 
 impl Book {
@@ -162,6 +173,37 @@ impl Book {
             format!("Recovered book {}", &self.id[..8])
         }
     }
+}
+
+/// The article saved in `folder`, checked: our version, plain files of its own, of a sane size.
+pub fn load_folder(folder: &Path) -> Option<Article> {
+    let own = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let path = folder.join("article.json");
+    if !own(&path) {
+        return None;
+    }
+    let mut bytes = vec![];
+    File::open(path).ok()?.take(ARTICLE_MOST + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > ARTICLE_MOST {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    if v.get("v").and_then(Value::as_u64) != Some(article::VERSION) {
+        return None;
+    }
+    let mut a = article::read(&v);
+    let kept = |name: &mut String| {
+        if !name.is_empty() && !own(&folder.join(&name)) {
+            name.clear();
+        }
+    };
+    kept(&mut a.lead);
+    for b in &mut a.blocks {
+        if let article::Block::Image(p) = b {
+            kept(&mut p.file);
+        }
+    }
+    Some(a)
 }
 
 /// Most recently opened first; one never opened counts from when it was added.
@@ -183,7 +225,7 @@ fn book_from(v: &Value) -> Option<Book> {
     }
     let position = v.get("position").and_then(|p| {
         let n = |k: &str| p.get(k).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-        Some(Saved { page: n("page").filter(|&n| n > 0)?, at: n("offset")?, snippet: snippet(p.get("snippet").and_then(Value::as_str).unwrap_or("")) })
+        Some(Saved { page: n("page").filter(|&n| n > 0)?, at: n("offset")?, snippet: snippet(p.get("snippet").and_then(Value::as_str).unwrap_or("")), looked: p.get("looked").and_then(Value::as_bool) == Some(true) })
     });
     Some(Book {
         title: text("title"),
@@ -194,6 +236,9 @@ fn book_from(v: &Value) -> Option<Book> {
         position,
         progress: v.get("progress").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0),
         missing: false,
+        url: text("url"),
+        site: text("site"),
+        minutes: number("minutes") as usize,
         id,
         extension,
     })
@@ -279,6 +324,16 @@ fn starts_as_pdf(f: &mut File) -> io::Result<bool> {
         }
     }
     Ok(head[..n].windows(5).any(|w| w == b"%PDF-"))
+}
+
+/// An article is known by its address: the same link gives the same entry.
+pub fn article_id(url: &str) -> String {
+    digest(&mut url.as_bytes(), None).expect("reading from memory")
+}
+
+/// Whether a book's own file, or an article's folder, is there.
+fn there(path: &Path, extension: &str) -> bool {
+    if extension == ARTICLE { path.join("article.json").is_file() } else { path.is_file() }
 }
 
 // ---- The library ----
@@ -384,8 +439,15 @@ impl Library {
             let path = entry?.path();
             let part = |s: Option<&std::ffi::OsStr>| s.and_then(|s| s.to_str()).unwrap_or("").to_string();
             let (id, extension) = (part(path.file_stem()), part(path.extension()));
-            if good_id(&id) && EXTENSIONS.contains(&extension.as_str()) && path.is_file() {
-                books.push(json!({"id": id, "extension": extension, "added": now()}));
+            if good_id(&id) && EXTENSIONS.contains(&extension.as_str()) && there(&path, &extension) {
+                let mut book = json!({"id": id, "extension": extension, "added": now(), "pages": usize::from(extension == ARTICLE)});
+                // An article says for itself what it is.
+                if let Some(a) = (extension == ARTICLE).then(|| self.load_article(&id)).flatten() {
+                    let title = if a.title.is_empty() { &a.site } else { &a.title };
+                    (book["title"], book["name"]) = (title.as_str().into(), a.url.as_str().into());
+                    (book["url"], book["site"], book["minutes"]) = (a.url.as_str().into(), a.site.as_str().into(), article::minutes(&a).0.into());
+                }
+                books.push(book);
             }
         }
         let index = json!({"version": VERSION, "books": books});
@@ -411,7 +473,7 @@ impl Library {
         let mut seen = HashSet::new();
         let mut books: Vec<Book> = index["books"].as_array().into_iter().flatten().filter_map(book_from).filter(|b| seen.insert(b.id.clone())).collect();
         for b in &mut books {
-            b.missing = !self.file(&b.id, &b.extension).is_file();
+            b.missing = !there(&self.file(&b.id, &b.extension), &b.extension);
         }
         sort(&mut books);
         Ok(books)
@@ -457,6 +519,7 @@ impl Library {
             position["page"] = saved.page.into();
             position["offset"] = saved.at.into();
             position["snippet"] = snippet(&saved.snippet).into();
+            position["looked"] = saved.looked.into();
             b.insert("progress".into(), progress.clamp(0.0, 1.0).into());
         })
     }
@@ -481,7 +544,7 @@ impl Library {
     /// if there is no such book, or if it cannot be noted.
     pub fn try_cover(&self, id: &str, extension: &str) -> bool {
         good_id(id)
-            && self.file(id, extension).is_file()
+            && there(&self.file(id, extension), extension)
             && fs::metadata(self.tried(id)).map_or(0, |m| m.len()) < COVER_TRIES
             && OpenOptions::new().append(true).create(true).mode(0o600).open(self.tried(id)).and_then(|mut f| f.write_all(b".")).is_ok()
     }
@@ -560,10 +623,16 @@ impl Library {
     fn sweep(&self, stale: Duration) {
         let Ok(entries) = fs::read_dir(self.books_dir()) else { return };
         for e in entries.flatten() {
-            let ours = e.file_name().to_string_lossy().starts_with(".import-");
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = name.starts_with(".import-") || name.starts_with(".article-");
             // By when it last changed here: a clone keeps the original's other dates.
             let old = e.metadata().is_ok_and(|m| (now() / 1000).saturating_sub(m.ctime().max(0) as u64) >= stale.as_secs());
-            if ours && old {
+            if ours && old && name.starts_with(".article-") {
+                // A folder we made; a link in its place is left alone.
+                if e.metadata().is_ok_and(|m| m.is_dir()) {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            } else if ours && old {
                 // One left by an earlier version may still carry the original's lock.
                 // A link would lead to someone else's file, so it is only taken away.
                 if e.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
@@ -572,6 +641,60 @@ impl Library {
                 let _ = fs::remove_file(e.path());
             }
         }
+    }
+
+    /// Saves a fetched article under its address: written to a folder of its own beside, then
+    /// renamed into place. One already there is kept, and its id given. Returns whether it is new.
+    pub fn add_article(&self, url: &str, article: &Article, images: &[(String, Vec<u8>)]) -> Result<(String, bool), Failure> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let id = article_id(url);
+        let lock = self.lock().map_err(unwritable)?;
+        self.sweep(STALE);
+        let mut index = self.read(&lock).map_err(unwritable)?;
+        let place = self.file(&id, ARTICLE);
+        let listed = index["books"].as_array().is_some_and(|b| b.iter().any(|b| b.get("id").and_then(Value::as_str) == Some(&id)));
+        if listed && there(&place, ARTICLE) {
+            return Ok((id, false));
+        }
+        let temporary = self.books_dir().join(format!(".article-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        let put = |name: &str, bytes: &[u8]| -> io::Result<()> {
+            let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(temporary.join(name))?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        };
+        let written = (|| {
+            fs::DirBuilder::new().mode(0o700).create(&temporary)?;
+            for (name, bytes) in images.iter().filter(|i| article::good_image(&i.0)) {
+                put(name, bytes)?;
+            }
+            put("article.json", &serde_json::to_vec(&article::json(article))?)?;
+            if place.is_dir() {
+                // A folder under this name without its article, or without its entry.
+                fs::remove_dir_all(&place)?;
+            }
+            fs::rename(&temporary, &place)
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err(unwritable(e));
+        }
+        let books = index["books"].as_array_mut().expect("checked when read");
+        if !listed {
+            let title = if article.title.is_empty() { article.site.as_str() } else { &article.title };
+            books.push(json!({"id": id, "extension": ARTICLE, "title": title, "name": url, "url": url, "site": article.site,
+                "minutes": article::minutes(article).0, "pages": 1, "added": now(), "opened": 0, "progress": 0.0}));
+        }
+        self.write(&lock, &index).map_err(unwritable)?;
+        Ok((id, true))
+    }
+
+    /// A saved article, checked again as untrusted. A picture that is not a plain file of ours in
+    /// its folder is taken as missing.
+    pub fn load_article(&self, id: &str) -> Option<Article> {
+        if !good_id(id) {
+            return None;
+        }
+        load_folder(&self.file(id, ARTICLE))
     }
 
     /// Puts a staged copy in its place and lists it. The same content again keeps the entry there
@@ -790,13 +913,13 @@ pub mod tests {
         index["books"][0]["position"] = json!({"page": 1, "offset": 0, "snippet": "", "chapter": 3});
         index["books"].as_array_mut().unwrap().push(json!({"kind": "something newer"}));
         fs::write(library.index(), index.to_string()).unwrap();
-        library.set_position(&id, &Saved { page: 2, at: 5, snippet: "x".repeat(200) }, 0.5).unwrap();
+        library.set_position(&id, &Saved { page: 2, at: 5, snippet: "x".repeat(200), looked: false }, 0.5).unwrap();
         library.opened(&id).unwrap();
         let after: Value = serde_json::from_slice(&fs::read(library.index()).unwrap()).unwrap();
         assert_eq!((&after["shelves"], &after["version"], &after["books"][0]["colour"]), (&json!(["later"]), &json!(9), &json!("green")));
         assert_eq!((&after["books"][0]["position"]["chapter"], &after["books"][1]["kind"]), (&json!(3), &json!("something newer")));
         let book = library.book(&id).unwrap();
-        assert_eq!((book.position.unwrap(), book.progress), (Saved { page: 2, at: 5, snippet: "x".repeat(80) }, 0.5));
+        assert_eq!((book.position.unwrap(), book.progress), (Saved { page: 2, at: 5, snippet: "x".repeat(80), looked: false }, 0.5));
         assert!(book.opened > 0);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -869,7 +992,7 @@ pub mod tests {
                 s.spawn(move || {
                     for p in half {
                         let (id, _) = import(&other, p);
-                        other.set_position(&id, &Saved { page: 1, at: 2, snippet: "s".into() }, 1.0).unwrap();
+                        other.set_position(&id, &Saved { page: 1, at: 2, snippet: "s".into(), looked: false }, 1.0).unwrap();
                     }
                 });
             }
@@ -902,7 +1025,7 @@ pub mod tests {
 
     #[test]
     fn sorting_and_progress() {
-        let book = |id: &str, added, opened| Book { id: id.into(), extension: "pdf".into(), title: String::new(), name: String::new(), pages: 0, added, opened, position: None, progress: 0.0, missing: false };
+        let book = |id: &str, added, opened| Book { id: id.into(), extension: "pdf".into(), title: String::new(), name: String::new(), pages: 0, added, opened, position: None, progress: 0.0, missing: false, url: String::new(), site: String::new(), minutes: 0 };
         let mut books = vec![book("a", 1, 0), book("b", 2, 50), book("c", 40, 0), book("d", 3, 60)];
         sort(&mut books);
         assert_eq!(books.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["d", "b", "c", "a"]);
@@ -916,7 +1039,7 @@ pub mod tests {
 
     #[test]
     fn finds_the_saved_sentence_again() {
-        let saved = Saved { page: 1, at: 100, snippet: "The second sentence is this one here.".into() };
+        let saved = Saved { page: 1, at: 100, snippet: "The second sentence is this one here.".into(), looked: false };
         let first = "An opening sentence.";
         let second = "The second sentence is this one here.";
         assert_eq!(restore(&saved, [(0, first), (100, second)]), Some(1));
@@ -931,5 +1054,48 @@ pub mod tests {
         assert_eq!(restore(&saved, [(0, first), (100, "Something else entirely.")]), None);
         assert_eq!(restore(&saved, []), None);
         assert_eq!(restore(&Saved { snippet: String::new(), ..saved }, [(100, second)]), None);
+    }
+
+    #[test]
+    fn articles_are_saved_once_checked_again_and_removed_whole() {
+        let root = scratch("article");
+        let library = Library::new(root.clone());
+        let article = article::read(&json!({"url": "https://a.example/x", "title": "Story", "site": "Site", "lead": "0.png",
+            "blocks": [{"t": "p", "r": [{"x": "Words to read."}]}, {"t": "img", "f": "0.png", "alt": "a"}, {"t": "img", "f": "1.png", "alt": "b"}]}));
+        let images = vec![("0.png".to_string(), b"picture".to_vec())];
+        let (id, new) = library.add_article("https://a.example/x", &article, &images).unwrap();
+        assert!(new);
+        assert_eq!(library.add_article("https://a.example/x", &article, &images).unwrap(), (id.clone(), false));
+        let books = library.books().unwrap();
+        assert_eq!(books.len(), 1);
+        let b = &books[0];
+        assert_eq!((b.extension.as_str(), b.title.as_str(), b.site.as_str(), b.url.as_str(), b.pages, b.minutes, b.missing), ("article", "Story", "Site", "https://a.example/x", 1, 1, false));
+        // The picture that was never written is missing when read back.
+        let back = library.load_article(&id).unwrap();
+        assert!(matches!(&back.blocks[2], article::Block::Image(p) if p.file.is_empty()));
+        assert_eq!(back.lead, "0.png");
+        library.set_position(&id, &Saved { page: 1, at: 7, snippet: "read.".into(), looked: false }, 0.5).unwrap();
+        assert_eq!(library.book(&id).unwrap().progress, 0.5);
+        // A lost index is made again from the folder.
+        fs::remove_file(root.join("index.json")).unwrap();
+        let again = library.books().unwrap().remove(0);
+        assert_eq!((again.extension.as_str(), again.title.as_str(), again.url.as_str(), again.site.as_str(), again.minutes), ("article", "Story", "https://a.example/x", "Site", 1));
+        // An unfinished save is swept, and a link there is not followed.
+        let left = root.join("library/.article-1-1");
+        fs::create_dir(&left).unwrap();
+        library.sweep(Duration::ZERO);
+        assert!(!left.exists() && library.file(&id, ARTICLE).is_dir());
+        fs::remove_file(library.file(&id, ARTICLE).join("article.json")).unwrap();
+        assert!(library.books().unwrap()[0].missing);
+        assert!(library.load_article(&id).is_none());
+        let trashed = std::cell::RefCell::new(vec![]);
+        library.remove(&id, |p| {
+            trashed.borrow_mut().push(p.to_path_buf());
+            fs::remove_dir_all(p).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(trashed.borrow()[..], [library.file(&id, ARTICLE)]);
+        assert!(library.books().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 }

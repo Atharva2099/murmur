@@ -3,6 +3,7 @@
 //! `style` block below. Nothing here moves or is see-through, so Reduce Motion and Reduce
 //! Transparency have nothing to turn off.
 
+use crate::bar::Pill;
 use crate::library;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
@@ -84,6 +85,10 @@ pub mod style {
     /// Widest the book button gets, and the narrowest.
     pub const BOOK_MAX: f64 = 360.0;
     pub const BOOK_MIN: f64 = 60.0;
+    /// In full screen the title bar is hidden, so a button floats in the top left corner: its size,
+    /// and its gap from the window's edges.
+    pub const CORNER: (f64, f64) = (92.0, 30.0);
+    pub const CORNER_GAP: f64 = 16.0;
     /// Small cover in the menu, and the longest title there, in characters.
     pub const MENU_COVER: (f64, f64) = (22.0, 30.0);
     pub const MENU_TITLE: usize = 48;
@@ -106,12 +111,19 @@ pub mod style {
 
     // ---- Wording ----
     pub const LIBRARY: &str = "Library";
-    pub const SEARCH_HINT: &str = "Search title or file name";
+    pub const SEARCH_HINT: &str = "Search title, site or file name";
     pub const ADD_TITLE: &str = "Add book";
+    pub const LINK_TITLE: &str = "Add article";
+    pub const LINK_SYMBOL: &str = "link";
+    pub const LINK_HINT: &str = "Paste a link";
+    pub const LINK_ADD: &str = "Add";
+    pub const COPY_LINK: &str = "Copy Link";
+    pub const ORIGINAL: &str = "Open Original in Browser";
     pub const CONTINUE: &str = "Continue reading";
     pub const ALL: &str = "All books";
+    pub const ALL_BOTH: &str = "All books and articles";
     pub const RESUME_TITLE: &str = "Resume";
-    pub const EMPTY: &str = "Add a PDF to start";
+    pub const EMPTY: &str = "Add a PDF or paste a link to start";
     pub const EMPTY_HINT: &str = "Drop files here, or";
     pub const NO_MATCH: &str = "No books match";
     pub const OPEN: &str = "Open";
@@ -189,13 +201,26 @@ pub struct Item {
     /// It has been opened.
     pub begun: bool,
     pub missing: bool,
-    /// The picture of its first page, if there is one.
+    /// The picture of its first page, or an article's lead picture, if there is one.
     pub cover: Option<PathBuf>,
+    /// An article's address, empty for a file; its site and minutes of listening.
+    pub url: String,
+    pub site: String,
+    pub minutes: usize,
 }
 
 impl Item {
     fn detail(&self) -> String {
-        if self.missing { style::MISSING.into() } else { style::progress(self.page, self.pages, self.begun) }
+        if self.missing {
+            return style::MISSING.into();
+        }
+        if self.url.is_empty() {
+            return style::progress(self.page, self.pages, self.begun);
+        }
+        // The time first, so that only a long site name is cut off.
+        let left = if self.progress > 0.0 { " left" } else { "" };
+        let site = if self.site.is_empty() { String::new() } else { format!(" \u{b7} {}", self.site) };
+        format!("{} min{left}{site}", self.minutes)
     }
 }
 
@@ -203,6 +228,8 @@ impl Item {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub books: Vec<Item>,
+    /// An article is on its way, and can be called off.
+    pub fetching: bool,
     /// Progress of a slow import.
     pub status: Option<String>,
     pub error: Option<String>,
@@ -212,6 +239,11 @@ pub struct State {
 #[derive(Debug)]
 pub enum Command {
     Open(String),
+    /// A link typed or pasted.
+    Link(String),
+    CancelFetch,
+    CopyLink(String),
+    Original(String),
     Add,
     Reveal(String),
     Remove(String),
@@ -466,7 +498,11 @@ impl Card {
         let menu = NSMenu::new(mtm);
         let Some(r) = root() else { return menu };
         let id = ns(&self.ivars().item.id);
-        for (title, action) in [(style::OPEN, sel!(menuOpen:)), (style::SHOW, sel!(menuShow:)), (style::REMOVE, sel!(menuRemove:))] {
+        let mut entries = vec![(style::OPEN, sel!(menuOpen:)), (style::SHOW, sel!(menuShow:)), (style::REMOVE, sel!(menuRemove:))];
+        if !self.ivars().item.url.is_empty() {
+            entries.splice(1..1, [(style::COPY_LINK, sel!(menuCopy:)), (style::ORIGINAL, sel!(menuOriginal:))]);
+        }
+        for (title, action) in entries {
             let item = unsafe { menu.addItemWithTitle_action_keyEquivalent(&ns(title), Some(action), ns_string!("")) };
             unsafe {
                 item.setTarget(Some(&r));
@@ -507,7 +543,7 @@ impl Card {
         }
         card.addSubview(&title);
         card.addSubview(&detail);
-        if item.cover.is_none() {
+        if item.cover.is_none() && item.url.is_empty() {
             let words = label(mtm, style::PLACEHOLDER_SIZE, false, &style::detail(), 5);
             words.setStringValue(&ns(&item.title));
             words.setAlignment(NSTextAlignment::Center);
@@ -568,9 +604,12 @@ impl Card {
                 };
                 NSGraphicsContext::restoreGraphicsState_class();
             }
-            None => {
+            None if data.item.url.is_empty() => {
                 style::placeholder().setFill();
                 outline.fill();
+            }
+            None => {
+                article_cover(&data.item, shown, &outline, data.wide);
             }
         }
         style::line().setStroke();
@@ -626,6 +665,14 @@ struct Parts {
     empty: Retained<NSTextField>,
     hint: Retained<NSTextField>,
     empty_add: Retained<KeyButton>,
+    link: Retained<KeyButton>,
+    empty_link: Retained<KeyButton>,
+    /// The row a link is pasted into, and what is wrong with it.
+    field: Retained<NSTextField>,
+    submit: Retained<KeyButton>,
+    cancel: Retained<KeyButton>,
+    problem: Retained<NSTextField>,
+    stop: Retained<KeyButton>,
 }
 
 #[derive(Default)]
@@ -642,6 +689,8 @@ struct Shown {
 }
 
 struct Data {
+    /// The row for a link is open.
+    linking: std::cell::Cell<bool>,
     send: Box<dyn Fn(Command)>,
     parts: OnceCell<Parts>,
     shown: RefCell<Shown>,
@@ -702,6 +751,31 @@ define_class!(
             self.send(Command::Add);
         }
 
+        #[unsafe(method(link:))]
+        fn link(&self, _sender: Option<&AnyObject>) {
+            self.link_row(true);
+        }
+        #[unsafe(method(submit:))]
+        fn submit(&self, _sender: Option<&AnyObject>) {
+            let Some(p) = self.ivars().parts.get() else { return };
+            self.send(Command::Link(p.field.stringValue().to_string()));
+        }
+        #[unsafe(method(cancelLink:))]
+        fn cancel_link(&self, _sender: Option<&AnyObject>) {
+            self.link_row(false);
+        }
+        #[unsafe(method(stopFetch:))]
+        fn stop_fetch(&self, _sender: Option<&AnyObject>) {
+            self.send(Command::CancelFetch);
+        }
+        /// ⌘V with nothing being typed into: a single link on the pasteboard is taken as one to add.
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            let text = NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString });
+            if let Some(link) = text.and_then(|t| one_link(&t.to_string())) {
+                self.send(Command::Link(link));
+            }
+        }
         #[unsafe(method(scrolled:))]
         fn scrolled(&self, _note: &NSNotification) {
             // A card scrolled from under the pointer is not told. AppKit can call this from inside a
@@ -727,7 +801,20 @@ define_class!(
 
         // Tab, Down and Return in the search field.
         #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn command(&self, _control: &NSControl, _text: &NSText, command: Sel) -> Bool {
+        fn command(&self, control: &NSControl, _text: &NSText, command: Sel) -> Bool {
+            // Return and Esc in the link's row.
+            if self.ivars().parts.get().is_some_and(|p| std::ptr::eq(control, &**p.field as &NSControl)) {
+                if command == sel!(insertNewline:) {
+                    if let Some(p) = self.ivars().parts.get() {
+                        self.send(Command::Link(p.field.stringValue().to_string()));
+                    }
+                } else if command == sel!(cancelOperation:) {
+                    self.link_row(false);
+                } else {
+                    return Bool::NO;
+                }
+                return Bool::YES;
+            }
             let count = self.ivars().shown.borrow().slots.len();
             if command == sel!(insertTab:) {
                 self.focus(1);
@@ -754,6 +841,18 @@ define_class!(
                 self.send(Command::Open(id));
             }
         }
+        #[unsafe(method(menuCopy:))]
+        fn menu_copy(&self, sender: &NSMenuItem) {
+            if let Some(id) = represented(sender) {
+                self.send(Command::CopyLink(id));
+            }
+        }
+        #[unsafe(method(menuOriginal:))]
+        fn menu_original(&self, sender: &NSMenuItem) {
+            if let Some(id) = represented(sender) {
+                self.send(Command::Original(id));
+            }
+        }
         #[unsafe(method(menuShow:))]
         fn menu_show(&self, sender: &NSMenuItem) {
             if let Some(id) = represented(sender) {
@@ -774,7 +873,50 @@ pub fn represented(item: &NSMenuItem) -> Option<String> {
     item.representedObject()?.downcast_ref::<NSString>().map(|s| s.to_string())
 }
 
+/// The text as a link, if it is one http or https link and nothing else.
+pub fn one_link(text: &str) -> Option<String> {
+    let t = text.trim();
+    let low = t.to_ascii_lowercase();
+    ((low.starts_with("http://") || low.starts_with("https://")) && t.len() <= 2000 && !t.contains(char::is_whitespace)).then(|| t.to_string())
+}
+
+/// The card of an article with no picture: its site and title on a colour that is the site's own.
+fn article_cover(item: &Item, at: NSRect, outline: &NSBezierPath, wide: bool) {
+    let hue = item.site.bytes().chain(item.url.bytes().take(if item.site.is_empty() { 60 } else { 0 })).fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b))) % 360;
+    // Deep enough for white to read on, in light and dark alike.
+    NSColor::colorWithHue_saturation_brightness_alpha(f64::from(hue) / 360.0, 0.42, 0.42, 1.0).setFill();
+    outline.fill();
+    let inset = if wide { 8.0 } else { 12.0 };
+    let words = |text: &str, font: Retained<NSFont>, alpha: f64, r: NSRect| {
+        let colour = NSColor::whiteColor().colorWithAlphaComponent(alpha);
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let values: [&AnyObject; 2] = [&font, &colour];
+        let attributes = NSDictionary::from_slices(&keys, &values);
+        let options = NSStringDrawingOptions::UsesLineFragmentOrigin | NSStringDrawingOptions::TruncatesLastVisibleLine;
+        unsafe { ns(text).drawWithRect_options_attributes_context(r, options, Some(&attributes), None) };
+    };
+    let (w, h) = (at.size.width - 2.0 * inset, at.size.height - 2.0 * inset);
+    let size = if wide { 10.0 } else { 15.0 };
+    words(&item.site.to_uppercase(), font(if wide { 7.0 } else { 9.0 }, true), 0.75, rect(at.origin.x + inset, at.origin.y + inset, w, if wide { 10.0 } else { 26.0 }));
+    let serif = NSFont::fontWithName_size(ns_string!("NewYork-Semibold"), size).or_else(|| NSFont::fontWithName_size(ns_string!("Georgia-Bold"), size));
+    let top = if wide { 22.0 } else { 40.0 };
+    words(&item.title, serif.unwrap_or_else(|| font(size, true)), 1.0, rect(at.origin.x + inset, at.origin.y + top, w, (h - top + inset).max(0.0)));
+}
+
 impl Root {
+    fn link_row(&self, open: bool) {
+        let Some(p) = self.ivars().parts.get() else { return };
+        let was = self.ivars().linking.replace(open);
+        if !was || !open {
+            p.field.setStringValue(ns_string!(""));
+            p.problem.setStringValue(ns_string!(""));
+        }
+        self.layout_parts();
+        if let Some(w) = self.window() {
+            w.makeFirstResponder(Some(if open { &p.field as &NSResponder } else { self }));
+        }
+    }
+
     fn send(&self, c: Command) {
         (self.ivars().send)(c);
     }
@@ -834,7 +976,7 @@ impl Root {
             let mut guard = self.ivars().shown.borrow_mut();
             let shown = &mut *guard;
             let query = shown.query.trim();
-            let found: Vec<usize> = (0..shown.state.books.len()).filter(|&i| library::matches(query, &shown.state.books[i].title, &shown.state.books[i].name)).collect();
+            let found: Vec<usize> = (0..shown.state.books.len()).filter(|&i| library::matches(query, &shown.state.books[i].title, &shown.state.books[i].name) || library::matches(query, &shown.state.books[i].site, "")).collect();
             // The last one opened, unless something is being looked for.
             let last = if query.is_empty() { shown.state.books.iter().position(|b| b.begun && !b.missing) } else { None };
             shown.slots.clear();
@@ -866,40 +1008,66 @@ impl Root {
         for card in old {
             card.removeFromSuperview();
         }
-        for v in [&**p.search as &NSView, &p.add, &p.scroll] {
+        let linking = self.ivars().linking.get();
+        let fetching = self.ivars().shown.borrow().state.fetching;
+        for v in [&**p.search as &NSView, &p.add, &p.link, &p.scroll] {
             v.setHidden(empty);
         }
-        for v in [&**p.icon as &NSView, &p.empty, &p.hint, &p.empty_add] {
+        for v in [&**p.field as &NSView, &p.submit, &p.cancel] {
+            v.setHidden(!linking);
+        }
+        p.problem.setHidden(!linking || p.problem.stringValue().length() == 0);
+        for v in [&**p.icon as &NSView, &p.empty, &p.hint, &p.empty_add, &p.empty_link] {
             v.setHidden(!empty);
         }
         let add = if narrow { ADD_NARROW } else { ADD };
         p.add.setTitle(&ns(if narrow { "" } else { ADD_TITLE }));
         p.add.setImagePosition(if narrow { NSCellImagePosition::ImageOnly } else { NSCellImagePosition::ImageLeading });
-        p.title.setFrame(rect(left, TOP, content - add - 8.0, ROW));
+        p.link.setTitle(&ns(if narrow { "" } else { LINK_TITLE }));
+        p.link.setImagePosition(if narrow { NSCellImagePosition::ImageOnly } else { NSCellImagePosition::ImageLeading });
+        let wide = if narrow { add } else { add + 8.0 };
+        let buttons = add + wide + 8.0;
+        p.title.setFrame(rect(left, TOP, content - buttons - 8.0, ROW));
         p.add.setFrame(rect(left + content - add, TOP, add, ROW));
+        p.link.setFrame(rect(left + content - buttons, TOP, wide, ROW));
         let header = if narrow && !empty {
             p.search.setFrame(rect(left, TOP + ROW + 8.0, content, 28.0));
             TOP + 2.0 * ROW + 8.0 + UNDER_HEADER
         } else {
-            p.search.setFrame(rect(left + content - add - 12.0 - SEARCH, TOP + 2.0, SEARCH, 28.0));
+            p.search.setFrame(rect(left + content - buttons - 12.0 - SEARCH.min(content - buttons - 120.0), TOP + 2.0, SEARCH.min(content - buttons - 120.0), 28.0));
             TOP + ROW + UNDER_HEADER
         };
+        // The link's row goes under the header, and at the top when there is nothing else.
+        let top = if empty { TOP } else { header - UNDER_HEADER + 8.0 };
+        let row = if content < 420.0 { content } else { content.min(560.0) };
+        let x = if empty { left + (content - row) / 2.0 } else { left };
+        p.field.setFrame(rect(x, top + 4.0, row - 148.0, 24.0));
+        p.submit.setFrame(rect(x + row - 142.0, top, 62.0, ROW));
+        p.cancel.setFrame(rect(x + row - 78.0, top, 78.0, ROW));
+        p.problem.setFrame(rect(x + 2.0, top + ROW + 2.0, row, 16.0));
+        let header = if linking && !empty { top + ROW + 24.0 } else { header };
         let foot = if message.is_some() { MESSAGE } else { 0.0 };
         p.message.setHidden(message.is_none());
         p.message.setStringValue(&ns(message.as_deref().unwrap_or("")));
         p.message.setTextColor(Some(&*if failed { error() } else { detail() }));
         p.message.setFrame(rect(pad, size.height - foot + 6.0, size.width - 2.0 * pad, 16.0));
+        p.stop.setHidden(!fetching || message.is_none());
+        p.stop.setFrame(rect(size.width - pad - 70.0, size.height - foot + 3.0, 70.0, 22.0));
 
         let area = self.drop_area();
         let middle = area.origin.y + area.size.height / 2.0;
         p.icon.setFrame(rect(area.origin.x, middle - 80.0, area.size.width, DROP_ICON));
         p.empty.setFrame(rect(area.origin.x + 8.0, middle - 24.0, area.size.width - 16.0, 24.0));
         p.hint.setFrame(rect(area.origin.x + 8.0, middle + 6.0, area.size.width - 16.0, 18.0));
-        p.empty_add.setFrame(rect(area.origin.x + (area.size.width - ADD) / 2.0, middle + 34.0, ADD, ROW));
+        let both = area.origin.x + (area.size.width - 2.0 * ADD - 16.0) / 2.0;
+        p.empty_add.setFrame(rect(both, middle + 34.0, ADD, ROW));
+        p.empty_link.setFrame(rect(both + ADD + 8.0, middle + 34.0, ADD + 8.0, ROW));
 
         p.continuing.setHidden(last.is_none());
         p.continuing.setFrame(rect(left, 4.0, content, 18.0));
         let (nothing, all) = none;
+        let articles = self.ivars().shown.borrow().state.books.iter().any(|b| !b.url.is_empty());
+        p.all.setStringValue(&NSString::from_str(if articles { style::ALL_BOTH } else { style::ALL }));
         p.all.setHidden(nothing);
         p.all.setFrame(rect(left, all + 4.0, content, 18.0));
         p.nothing.setHidden(!nothing);
@@ -1035,7 +1203,7 @@ pub struct Home(Retained<Root>);
 impl Home {
     /// Over the whole of `parent`, above what is in it already.
     pub fn new(mtm: MainThreadMarker, parent: &NSView, send: Box<dyn Fn(Command)>) -> Home {
-        let data = Data { send, parts: OnceCell::new(), shown: RefCell::default(), images: RefCell::default() };
+        let data = Data { linking: Default::default(), send, parts: OnceCell::new(), shown: RefCell::default(), images: RefCell::default() };
         let frame = parent.bounds();
         let root: Retained<Root> = unsafe { msg_send![super(Root::alloc(mtm).set_ivars(data)), initWithFrame: frame] };
         root.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
@@ -1091,10 +1259,24 @@ impl Home {
         let hint = centred(style::EMPTY_HINT, style::HEADING_SIZE, false, &style::detail());
         let empty_add = button(mtm, style::ADD_TITLE, &root, sel!(add:), style::ADD_TITLE);
 
-        for v in [&**title as &NSView, &search, &add, &scroll, &message, &icon, &empty, &hint, &empty_add] {
+        let link = button(mtm, style::LINK_TITLE, &root, sel!(link:), style::LINK_TITLE);
+        link.setImage(symbol(style::LINK_SYMBOL, style::LINK_TITLE).as_deref());
+        let empty_link = button(mtm, style::LINK_TITLE, &root, sel!(link:), style::LINK_TITLE);
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::ZERO);
+        field.setPlaceholderString(Some(&ns(style::LINK_HINT)));
+        field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+        field.setUsesSingleLineMode(true);
+        describe(&field, style::LINK_HINT);
+        let _: () = unsafe { msg_send![&*field, setDelegate: &*root] };
+        let submit = button(mtm, style::LINK_ADD, &root, sel!(submit:), style::LINK_ADD);
+        let cancel = button(mtm, style::CANCEL, &root, sel!(cancelLink:), style::CANCEL);
+        let problem = label(mtm, style::DETAIL_SIZE, false, &style::error(), 1);
+        let stop = button(mtm, style::CANCEL, &root, sel!(stopFetch:), style::CANCEL);
+        stop.setControlSize(NSControlSize::Small);
+        for v in [&**title as &NSView, &search, &add, &scroll, &message, &icon, &empty, &hint, &empty_add, &link, &empty_link, &field, &submit, &cancel, &problem, &stop] {
             root.addSubview(v);
         }
-        let _ = root.ivars().parts.set(Parts { title, search, add, scroll, sheet, continuing, all, nothing, message, icon, empty, hint, empty_add });
+        let _ = root.ivars().parts.set(Parts { title, search, add, scroll, sheet, continuing, all, nothing, message, icon, empty, hint, empty_add, link, empty_link, field, submit, cancel, problem, stop });
         parent.addSubview(&root);
         ROOT.with(|r| {
             let _ = r.set(root.clone());
@@ -1117,6 +1299,27 @@ impl Home {
     }
 
     /// Where the keyboard starts: the page itself, so that nothing is being typed into.
+    /// Opens the row for a link, ready for typing.
+    pub fn add_link(&self) {
+        self.0.link_row(true);
+    }
+
+    /// Says what is wrong with the link in the row, opening it if need be.
+    pub fn link_problem(&self, text: &str, link: &str) {
+        self.0.link_row(true);
+        if let Some(p) = self.0.ivars().parts.get() {
+            p.problem.setStringValue(&ns(text));
+            p.field.setStringValue(&ns(link));
+        }
+        self.0.layout_parts();
+    }
+
+    pub fn close_link(&self) {
+        if self.0.ivars().linking.get() {
+            self.0.link_row(false);
+        }
+    }
+
     pub fn take_keys(&self) {
         if let Some(w) = self.0.window() {
             w.makeFirstResponder(Some(&self.0));
@@ -1256,6 +1459,35 @@ impl TitleBar {
     }
 }
 
+/// The way back to the library in full screen, where macOS hides the title bar.
+pub struct Corner(Pill);
+
+impl Corner {
+    pub fn new(mtm: MainThreadMarker, parent: &NSView, target: &AnyObject, go_home: Sel) -> Corner {
+        let (w, h) = style::CORNER;
+        let pill = Pill::new(mtm, w, h, h / 2.0);
+        let button = unsafe { NSButton::buttonWithTitle_target_action(&ns(style::LIBRARY), Some(target), Some(go_home), mtm) };
+        button.setBordered(false);
+        button.setFont(Some(&font(crate::bar::style::TEXT_SIZE, false)));
+        button.setImage(symbol(style::HOME_SYMBOL, style::LIBRARY).as_deref());
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+        button.setImageHugsTitle(true);
+        button.setFrame(rect(0.0, 0.0, w, h));
+        button.setToolTip(Some(&ns(style::HOME)));
+        describe(&button, style::LIBRARY);
+        pill.add(&button);
+        let height = parent.bounds().size.height;
+        pill.outer.setFrame(rect(style::CORNER_GAP, height - style::CORNER_GAP - h, w, h));
+        pill.outer.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxXMargin | NSAutoresizingMaskOptions::ViewMinYMargin);
+        parent.addSubview(&pill.outer);
+        Corner(pill)
+    }
+
+    pub fn show(&self, on: bool) {
+        self.0.show(on);
+    }
+}
+
 /// The recent books, the current one ticked, then Open File and Home.
 pub fn book_menu(mtm: MainThreadMarker, books: &[Item], current: Option<&str>, target: &AnyObject, pick: Sel, open: Option<Sel>, home: Option<Sel>) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
@@ -1314,6 +1546,14 @@ pub fn fill_menu(mtm: MainThreadMarker, menu: &NSMenu, books: &[Item], current: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_web_link_is_taken_from_the_pasteboard() {
+        assert_eq!(one_link(" https://a.example/x?y=1\n").as_deref(), Some("https://a.example/x?y=1"));
+        for no in ["a.example/x", "file:///etc/hosts", "javascript:alert(1)", "https://a.example/ https://b.example/", "see https://a.example/"] {
+            assert_eq!(one_link(no), None, "{no}");
+        }
+    }
 
     #[test]
     fn columns_fit_the_width() {

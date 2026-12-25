@@ -35,6 +35,8 @@ pub enum Kind {
     Equation,
     /// The loose labels of a diagram or chart, as one.
     Figure,
+    /// A code listing, which is shown and not read out.
+    Code,
 }
 
 /// Where a sentence sits: UTF-16 units `start..end` of one page's string.
@@ -70,6 +72,8 @@ pub enum Reason {
     Citation,
     /// A sentence with nothing in it for a voice.
     Unspoken,
+    /// A code listing, said only as "code".
+    Code,
 }
 
 /// Something on the page that is not spoken as written.
@@ -1163,7 +1167,7 @@ fn without_leaders(s: &str) -> String {
 
 /// "Smith, J." / "A. B. (1990)" is one list of authors. `text::split` takes the "A" for the word
 /// that opens a sentence, so two pieces with initials either side of the cut are put back.
-fn join_initials(s: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+pub fn join_initials(s: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     let initial = |w: &str| {
         let mut c = w.chars();
         c.next().is_some_and(char::is_uppercase) && c.next() == Some('.') && c.next().is_none()
@@ -1219,6 +1223,25 @@ fn list(reason: Reason, anchors: &[Anchor], pages: &[Page], out: &mut Output) {
             out.removed.push(Removed { reason, text: source(&pages[i], at), at });
         }
     }
+}
+
+/// What is said for each sentence of `plain`. A stretch with nothing to say (a row of bullets)
+/// goes with its neighbour. `shown` is where the text ends.
+pub fn spoken(plain: &str, ranges: Vec<Range<usize>>, shown: usize) -> Vec<(Range<usize>, String)> {
+    let mut made: Vec<(Range<usize>, String)> = vec![];
+    let mut silent: Option<usize> = None;
+    for r in ranges {
+        let say = text::speakable(&spell_ligatures(&without_leaders(plain[r.clone()].trim())), &[]);
+        match made.last_mut() {
+            _ if !say.is_empty() => made.push((silent.take().unwrap_or(r.start)..r.end, say)),
+            Some(last) => last.0.end = r.end,
+            None => silent = Some(silent.unwrap_or(r.start)),
+        }
+    }
+    if let (true, Some(start)) = (made.is_empty(), silent) {
+        made.push((start..shown, String::new()));
+    }
+    made
 }
 
 /// One block to sentences.
@@ -1285,20 +1308,7 @@ fn speak(block: &Block, continues: bool, words: &Words, pages: &[Page], out: &mu
             r.end += 1;
         }
     }
-    let mut made: Vec<(Range<usize>, String)> = vec![];
-    // A stretch with nothing to say (a row of bullets) goes with its neighbour.
-    let mut silent: Option<usize> = None;
-    for r in ranges {
-        let say = text::speakable(&spell_ligatures(&without_leaders(plain[r.clone()].trim())), &[]);
-        match made.last_mut() {
-            _ if !say.is_empty() => made.push((silent.take().unwrap_or(r.start)..r.end, say)),
-            Some(last) => last.0.end = r.end,
-            None => silent = Some(silent.unwrap_or(r.start)),
-        }
-    }
-    if let (true, Some(start)) = (made.is_empty(), silent) {
-        made.push((start..shown, String::new()));
-    }
+    let made = spoken(&plain, ranges, shown);
     let last = made.len().saturating_sub(1);
     for (i, (r, say)) in made.into_iter().enumerate() {
         let rest = match block.kind {
@@ -1449,6 +1459,8 @@ fn joins(block: Option<&Block>, l: &Line, kind: Kind, t: Typical) -> bool {
         Kind::Equation => prev.page != l.page || prev.top - l.top < t.h * 4.0,
         // One figure's labels arrive together, with its caption between it and the next.
         Kind::Figure => prev.page == l.page,
+        // Only an article has these.
+        Kind::Code => false,
     }
 }
 

@@ -20,6 +20,11 @@ type Ref = *const c_void;
 unsafe extern "C" {
     fn CFURLCreateFromFileSystemRepresentation(alloc: Ref, path: *const u8, len: isize, directory: u8) -> Ref;
     fn CFRelease(object: Ref);
+    fn CFNumberCreate(alloc: Ref, kind: isize, value: *const c_void) -> Ref;
+    fn CFDictionaryCreate(alloc: Ref, keys: *const Ref, values: *const Ref, count: isize, key_calls: Ref, value_calls: Ref) -> Ref;
+    static kCFBooleanTrue: Ref;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -52,6 +57,11 @@ unsafe extern "C" {
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
+    fn CGImageSourceCreateWithURL(url: Ref, options: Ref) -> Ref;
+    fn CGImageSourceCreateThumbnailAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
+    static kCGImageSourceCreateThumbnailFromImageAlways: Ref;
+    static kCGImageSourceThumbnailMaxPixelSize: Ref;
+    static kCGImageSourceCreateThumbnailWithTransform: Ref;
     fn CGImageDestinationCreateWithURL(url: Ref, kind: *const NSString, count: usize, options: Ref) -> Ref;
     fn CGImageDestinationAddImage(to: Ref, image: Ref, properties: Ref);
     fn CGImageDestinationFinalize(to: Ref) -> bool;
@@ -126,6 +136,10 @@ pub fn inspect(path: &Path) -> Option<Info> {
 
 /// Draws the first page into a PNG at `to`. False for a locked or broken file.
 pub fn render(path: &Path, to: &Path) -> bool {
+    // An article's cover is its lead picture.
+    if path.parent().and_then(Path::extension).is_some_and(|e| e == "article") {
+        return picture(path, to);
+    }
     let Some((doc, true)) = open(path) else { return false };
     unsafe {
         let page = CGPDFDocumentGetPage(doc.0, 1);
@@ -158,7 +172,13 @@ pub fn render(path: &Path, to: &Path) -> bool {
         if image.is_null() {
             return false;
         }
-        // Written beside, then renamed, so that half a picture is never read.
+        write_png(image, to)
+    }
+}
+
+/// Written beside, then renamed, so that half a picture is never read. Releases the image.
+unsafe fn write_png(image: Ref, to: &Path) -> bool {
+    unsafe {
         let temporary = to.with_extension("tmp");
         let done = url(&temporary).is_some_and(|out| {
             let kind = NSString::from_str("public.png");
@@ -174,6 +194,28 @@ pub fn render(path: &Path, to: &Path) -> bool {
         });
         CGImageRelease(image);
         done && std::fs::rename(&temporary, to).is_ok()
+    }
+}
+
+/// A smaller copy of a picture, as a PNG. False for what ImageIO cannot read, an SVG say.
+fn picture(path: &Path, to: &Path) -> bool {
+    let Some(from) = url(path) else { return false };
+    unsafe {
+        let source = CGImageSourceCreateWithURL(from, std::ptr::null());
+        CFRelease(from);
+        if source.is_null() {
+            return false;
+        }
+        let size: i32 = TALLEST as i32;
+        let number = CFNumberCreate(std::ptr::null(), 3, (&raw const size).cast());
+        let keys = [kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize, kCGImageSourceCreateThumbnailWithTransform];
+        let values = [kCFBooleanTrue, number, kCFBooleanTrue];
+        let options = CFDictionaryCreate(std::ptr::null(), keys.as_ptr(), values.as_ptr(), 3, (&raw const kCFTypeDictionaryKeyCallBacks).cast(), (&raw const kCFTypeDictionaryValueCallBacks).cast());
+        CFRelease(number);
+        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options);
+        CFRelease(options);
+        CFRelease(source);
+        !image.is_null() && write_png(image, to)
     }
 }
 

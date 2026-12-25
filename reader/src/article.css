@@ -1,0 +1,57 @@
+/* The reading view of an article. --size (the text size) is set by the app: ⌘+ ⌘- ⌘0. */
+:root {
+  color-scheme: light dark;
+  --size: 19px;
+  --paper: #fdfcfa;
+  --ink: #1d1d1f;
+  --soft: #6e6e73;
+  --line: #e4e1da;
+  --block: #f4f2ed;
+  --link: #0a66c2;
+  --mark: #ffe86b;              /* bar::style::HIGHLIGHT */
+  --mark-ink: #1d1d1f;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #1c1c1e; --ink: #e8e6e3; --soft: #98989d; --line: #3a3a3c; --block: #27272a; --link: #6cb2ff; --mark: #5c501d; --mark-ink: #fff6c9; }
+}
+html { background: var(--paper); }
+body {
+  margin: 0;
+  /* Room for the section ticks at the right, and for the playback bar below. */
+  padding: 48px 56px 160px 40px;
+  color: var(--ink);
+  font: var(--size)/1.6 ui-serif, "New York", Georgia, serif;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+}
+article { max-width: 36em; margin: 0 auto; overflow-wrap: break-word; }
+h1, h2, h3, h4, h5, h6, .byline, figcaption, table, .missing { font-family: ui-sans-serif, -apple-system, sans-serif; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.7em 0 0.6em; letter-spacing: -0.01em; }
+h1.title { font-size: 1.85em; margin: 0 0 0.4em; }
+h2 { font-size: 1.35em; }
+h3 { font-size: 1.15em; }
+h4, h5, h6 { font-size: 1em; }
+.byline { color: var(--soft); font-size: 0.78em; margin: 0 0 2.2em; padding-bottom: 1.4em; border-bottom: 1px solid var(--line); }
+p { margin: 0 0 1.05em; }
+a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 0.15em; }
+ul, ol { padding-left: 1.4em; margin: 0 0 1.05em; }
+li { margin: 0.3em 0; }
+blockquote { margin: 1.3em 0; padding: 0 0 0 1em; border-left: 3px solid var(--line); color: var(--soft); }
+code { font: 0.82em/1.5 ui-monospace, Menlo, monospace; background: var(--block); border-radius: 4px; padding: 0.1em 0.3em; }
+pre { overflow-x: auto; background: var(--block); border-radius: 8px; padding: 14px 16px; margin: 1.3em 0; }
+pre code { background: none; padding: 0; }
+figure { margin: 1.8em 0; text-align: center; }
+img { max-width: 100%; height: auto; border-radius: 6px; }
+figcaption { color: var(--soft); font-size: 0.75em; line-height: 1.45; margin-top: 0.7em; }
+.missing { color: var(--soft); font-size: 0.8em; border: 1px dashed var(--line); border-radius: 6px; padding: 1em; }
+/* Wide things scroll within themselves, never the page. */
+.wide, .equation { overflow-x: auto; margin: 1.5em 0; }
+table { border-collapse: collapse; font-size: 0.78em; line-height: 1.45; min-width: 100%; }
+th, td { border-bottom: 1px solid var(--line); padding: 7px 12px 7px 0; text-align: left; vertical-align: top; }
+th { border-bottom-width: 2px; }
+.equation { text-align: center; }
+math { font-size: 1.05em; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2.2em 25%; }
+/* The sentence being read. Colour and shadow only, so that nothing moves as it does. */
+.mark { background: var(--mark); color: var(--mark-ink); border-radius: 3px; box-shadow: 0 0 0 2px var(--mark); -webkit-box-decoration-break: clone; }
+.mark a, .mark code { color: inherit; background: transparent; }

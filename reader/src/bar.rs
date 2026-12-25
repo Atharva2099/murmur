@@ -167,8 +167,8 @@ define_class!(
 );
 
 /// A pill of blurred glass with `content` on it.
-struct Pill {
-    outer: Retained<NSView>,
+pub struct Pill {
+    pub outer: Retained<NSView>,
     content: Retained<Backing>,
 }
 
@@ -178,7 +178,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 impl Pill {
     /// Liquid Glass, or a plain blur before macOS 26, as Murmur's dial does.
-    fn new(mtm: MainThreadMarker, w: f64, h: f64, radius: f64) -> Pill {
+    pub fn new(mtm: MainThreadMarker, w: f64, h: f64, radius: f64) -> Pill {
         let frame = rect(0.0, 0.0, w, h);
         let content: Retained<Backing> = unsafe { msg_send![super(Backing::alloc(mtm).set_ivars(radius)), initWithFrame: frame] };
         let fill = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
@@ -209,6 +209,11 @@ impl Pill {
         Pill { outer, content }
     }
 
+    /// Puts a view on it.
+    pub fn add(&self, view: &NSView) {
+        self.content.addSubview(view);
+    }
+
     fn radius(&self, mtm: MainThreadMarker, radius: f64) {
         let _ = mtm;
         if let Some(g) = self.outer.downcast_ref::<NSGlassEffectView>() {
@@ -217,7 +222,7 @@ impl Pill {
         self.content.setNeedsDisplay(true);
     }
 
-    fn show(&self, on: bool) {
+    pub fn show(&self, on: bool) {
         if on != self.outer.isHidden() {
             return;
         }

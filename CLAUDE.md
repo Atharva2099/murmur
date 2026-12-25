@@ -15,3 +15,12 @@ The Mac this is built on is short of disk. These rules apply to every session an
 - **Never run a plain `cargo clean` in `reader/`:** it also deletes the packaged app the user may be using.
 - **Only clear build output and files you made.** Never the library in `~/Library/Application Support`, `reader/samples`, or anything outside this repo and the scratchpad. If a delete is blocked, give the user the command instead of working around it.
 - **Report the size** of `target` and the free disk space when a milestone is handed over, and say so before starting anything that needs more than 1 GB.
+
+## Testing never gets in the user's way
+
+The user works on this Mac while the app is being tested. These rules apply to every session and every agent; put them in the brief of any agent that runs the app.
+
+- **Nothing may appear on screen, take the focus, make a sound or move the pointer.** Run the app only through `shot` and `play`: their windows sit behind the desktop picture, ignore the real pointer and are muted. Pictures of them still work.
+- **Never open the packaged app, a menu, an alert or a system dialog in a test.** Menus and alerts cannot be hidden: check their contents in code, and leave trying them to the user.
+- **No system-wide clicks, keys or screenshots.** Send events to the test window only.
+- **Leave the user's own copies of the app alone**, even old ones, and stop every process you started.

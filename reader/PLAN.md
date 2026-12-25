@@ -65,8 +65,12 @@ reader/src/
 ├── library.rs   milestone 3
 ├── sections.rs  milestone 3: the sections of a document
 ├── glider.rs    milestone 3: the column of ticks and its list, and their looks
-├── article.rs   milestone 4: fetching and cleaning articles
+├── fetch.rs     milestone 4: the hidden fetch of a link and its pictures
+├── article.js   milestone 4: finds the article in the fetched page
+├── article.rs   milestone 4: checks what was found, and writes our own page from it
 ├── web.rs       milestone 4: the locked-down page view
+├── page.js      milestone 4: marks, scrolls and reports clicks in that view
+├── article.css  milestone 4: how an article looks
 ├── epub.rs      milestone 5
 └── dial.rs      milestone 6
 ```
@@ -143,14 +147,16 @@ The reading view and playback bar from milestone 2 are approved: leave their loo
 ### 4. Web articles
 Reading blogs and articles like Safari's reader mode, from a pasted link. WebKit is used in two separate ways:
 
-- **Fetching, hidden:** a `WKWebView` that is never shown loads the link once, with no logins and nothing kept afterwards (a non-persistent data store). Mozilla's Readability, bundled with the app, finds the article. The view is then closed.
+- **Fetching, hidden:** a `WKWebView` that is never shown loads the link once, with no logins and nothing kept afterwards (a non-persistent data store). Mozilla's Readability (`vendor/readability/`, version 0.6.0, unchanged), bundled with the app, finds the article. The view is then closed.
 - **Reading, visible:** a second view shows only the cleaned, saved copy, as described under EPUB: page JavaScript off, no network, images from a private scheme.
 
-Our own code cleans the result again with a short list of allowed tags, since Readability does not make a page safe. The article and its pictures are saved in the library, so it opens offline and keeps its place. Voice, bar, highlighting, click to read and the section glider work as they do for PDFs. Text size can be changed, and the page follows light or dark mode. PDFs do not use WebKit.
+What it finds is turned into plain data: paragraphs, headings, lists, quotes, code, tables, pictures and maths. Our own code writes the page shown from that data, so no HTML from the site is ever kept or shown. The article and its pictures are saved in the library, so it opens offline and keeps its place. Voice, bar, highlighting, click to read and the section glider work as they do for PDFs. Text size can be changed, and the page follows light or dark mode. PDFs do not use WebKit.
 
 Pages behind a login or paywall may come through cut short: the app has no logins, and says so when an article looks cut off. A browser button that hands over the open page is a later step.
 
 **Done when:** ten real articles from different sites read correctly; hostile pages are cleaned or refused; nothing is fetched except the link that was added and what its page needs; and WebKit's memory is measured and given back when the article is closed.
+
+**Measured (25 December 2026):** with a Wikipedia article open the app used 158 MB, and WebKit's processes 83 MB more. After going home the app used 51 MB, and of WebKit only an idle 13 MB process was left until the app is quit. PDFs and the home page start none of it.
 
 ### 5. EPUB
 Parser and contents, shown in the view made for articles.

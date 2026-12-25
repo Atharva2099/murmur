@@ -433,12 +433,12 @@ impl Restoring {
 /// What may be written as the place. `marked` is the marked sentence, `had_mark` that something
 /// has been marked since opening, `moved` that the user has scrolled since. A page alone is only
 /// written for someone who has gone elsewhere and marked nothing.
-pub fn place_to_keep(pending: bool, marked: Option<Saved>, had_mark: bool, moved: bool, page: impl FnOnce() -> usize) -> Option<Saved> {
+pub fn place_to_keep(pending: bool, marked: Option<Saved>, had_mark: bool, moved: bool, other: impl FnOnce() -> Saved) -> Option<Saved> {
     match marked {
         _ if pending => None,
         Some(m) => Some(m),
         None if had_mark || !moved => None,
-        None => Some(Saved { page: page(), at: 0, snippet: String::new() }),
+        None => Some(other()),
     }
 }
 
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_saved_place_keeps_through_keys_before_it_is_ready() {
-        let saved = Saved { page: 4, at: 9, snippet: "words".into() };
+        let saved = Saved { page: 4, at: 9, snippet: "words".into(), looked: false };
         let mut r = Restoring::new(saved.clone());
         r.space();
         r.arrow(true);
@@ -607,15 +607,15 @@ mod tests {
 
     #[test]
     fn a_page_alone_is_written_only_for_one_who_has_moved() {
-        let marked = Saved { page: 2, at: 5, snippet: "a".into() };
-        let page = || 7;
+        let marked = Saved { page: 2, at: 5, snippet: "a".into(), looked: false };
+        let page = || Saved { page: 7, at: 0, snippet: String::new(), looked: false };
         assert_eq!(place_to_keep(true, Some(marked.clone()), true, true, page), None);
         assert_eq!(place_to_keep(false, Some(marked.clone()), false, false, page), Some(marked));
         // Read, then cleared: what was saved stays.
         assert_eq!(place_to_keep(false, None, true, true, page), None);
         // Opened and closed without touching it.
         assert_eq!(place_to_keep(false, None, false, false, page), None);
-        assert_eq!(place_to_keep(false, None, false, true, page), Some(Saved { page: 7, at: 0, snippet: String::new() }));
+        assert_eq!(place_to_keep(false, None, false, true, page), Some(Saved { page: 7, at: 0, snippet: String::new(), looked: false }));
     }
 
     /// A page from lines of (x, top, text): each letter 5 wide, lines 10 tall.
