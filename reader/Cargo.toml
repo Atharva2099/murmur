@@ -6,9 +6,14 @@ edition = "2024"
 [dependencies]
 objc2 = "0.6.5"
 # Only what is used, as in Murmur: the default features link AppKit, CoreGraphics and more.
-objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "PDFPage", "PDFSelection", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSRange", "NSString", "NSURL", "objc2-core-foundation"] }
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "PDFDocument", "PDFPage", "PDFSelection", "PDFView", "PDFPageOverlayViewProvider", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "objc2-core-foundation", "NSAccessibility", "NSAlert", "NSAnimation", "NSAnimationContext", "NSGlassEffectView", "NSPopUpButton", "NSScroller", "NSVisualEffectView", "NSWorkspace", "NSAppearance", "NSApplication", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSClipView", "NSColor", "NSControl", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScrollView", "NSSecureTextField", "NSText", "NSTextField", "NSView", "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+# The voice, as Murmur builds it. "hf" only adds the tokenizer: nothing here downloads.
+ptts = { version = "=0.10.1", features = ["hf", "accelerate"], default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -16,3 +21,25 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Everything but the voice is built for size.
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.xn]
+opt-level = 3
+[profile.release.package.xn-gemm]
+opt-level = 3
+[profile.release.package.xn-gemm-common]
+opt-level = 3
+[profile.release.package.xn-gemm-f32]
+opt-level = 3
+[profile.release.package.xn-gemm-f16]
+opt-level = 3
+[profile.release.package.ptts]
+opt-level = 3
+[profile.release.package.half]
+opt-level = 3
+[profile.release.package.rayon]
+opt-level = 3
+[profile.release.package.rayon-core]
+opt-level = 3

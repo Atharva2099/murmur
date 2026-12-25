@@ -24,6 +24,8 @@ pub struct Page {
     pub text: Vec<u16>,
     /// One box for each unit of `text`. The boxes of one line share their height.
     pub boxes: Vec<Rect>,
+    /// Units past the most that is read of one page, left out of `text`.
+    pub dropped: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +50,7 @@ pub struct Sentence {
     pub show: String,
     pub say: String,
     pub kind: Kind,
-    /// Seconds of quiet afterwards, for the app's playback; the command line has no use for it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Seconds of quiet afterwards, when spoken.
     pub rest: f32,
     pub anchors: Vec<Anchor>,
 }
@@ -85,6 +86,8 @@ pub struct Output {
     pub removed: Vec<Removed>,
     /// Pages with no text at all.
     pub empty: Vec<usize>,
+    /// Pages too long to be read in full, and how many units of each were left out.
+    pub cut: Vec<(usize, usize)>,
 }
 
 /// How many pages either side are looked at for running headers and typical sizes, so that the
@@ -272,7 +275,7 @@ fn upright(p: &Page) -> Page {
         _ => *b,
     };
     let (width, height) = if way == 90 || way == 270 { (h, w) } else { (w, h) };
-    Page { number: p.number, width, height, text: p.text.clone(), boxes: p.boxes.iter().map(turn).collect() }
+    Page { number: p.number, width, height, text: p.text.clone(), boxes: p.boxes.iter().map(turn).collect(), dropped: p.dropped }
 }
 
 /// The page's string cut at its newlines, each piece with its box. Sideways stretches (a margin
@@ -1313,10 +1316,11 @@ fn speak(block: &Block, continues: bool, words: &Words, pages: &[Page], out: &mu
 
 /// Lays out pages that follow one another. Each page is judged with at most `WINDOW` pages either
 /// side; only the vocabulary for hyphens draws on everything given.
-pub fn layout(pages: &[Page]) -> Output {
+pub fn layout<P: std::borrow::Borrow<Page>>(pages: &[P]) -> Output {
     let mut out = Output::default();
-    let pages: Vec<Page> = pages.iter().map(upright).collect();
+    let pages: Vec<Page> = pages.iter().map(|p| upright(p.borrow())).collect();
     let pages = &pages[..];
+    out.cut = pages.iter().filter(|p| p.dropped > 0).map(|p| (p.number, p.dropped)).collect();
     let (mut lines, sideways): (Vec<Vec<Line>>, Vec<Vec<Line>>) = pages
         .iter()
         .enumerate()
@@ -1567,7 +1571,7 @@ mod tests {
     }
 
     fn page(number: usize, lines: &[L]) -> Page {
-        let mut p = Page { number, width: 612.0, height: 792.0, text: vec![], boxes: vec![] };
+        let mut p = Page { number, width: 612.0, height: 792.0, text: vec![], boxes: vec![], dropped: 0 };
         for (n, L(top, size, segs)) in lines.iter().enumerate() {
             if n > 0 {
                 p.text.push(10);
@@ -2010,7 +2014,7 @@ mod tests {
     /// The page as it looks turned a quarter anticlockwise, so that its text reads upwards.
     fn on_its_side(p: &Page) -> Page {
         let boxes = p.boxes.iter().map(|b| if b.x1 > b.x0 { Rect { x0: p.height - b.y1, y0: b.x0, x1: p.height - b.y0, y1: b.x1 } } else { *b }).collect();
-        Page { number: p.number, width: p.height, height: p.width, text: p.text.clone(), boxes }
+        Page { number: p.number, width: p.height, height: p.width, text: p.text.clone(), boxes, dropped: 0 }
     }
 
     #[test]

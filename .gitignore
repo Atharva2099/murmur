@@ -2,4 +2,4 @@ target/
 /murmur/voice-tests
 /murmur/dist
 /reader/samples
-/.claude_session
+.claude_session

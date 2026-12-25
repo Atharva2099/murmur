@@ -1,12 +1,19 @@
-//! Murmur Reader, milestone 1: print a PDF's text in the order and form it would be read aloud.
+//! Murmur Reader: a PDF window that reads aloud from the sentence clicked, and a command that prints
+//! a PDF's text in the order and form it would be read aloud.
 
 // Copied from Murmur unchanged; parts of them wait for the app.
 #[allow(dead_code)]
 mod alike;
+mod audio;
+mod bar;
 mod layout;
 mod pdf;
+mod play;
+mod reader;
 #[allow(dead_code)]
 mod text;
+mod ui;
+mod voice;
 
 use layout::{Kind, Reason};
 use std::io::{ErrorKind, Write};
@@ -72,6 +79,10 @@ fn run(args: Args, to: &mut impl Write) -> Result<std::io::Result<()>, String> {
     let out = layout::layout(&pages);
     let wanted = |p: usize| (first..=last).contains(&p);
 
+    let cut: Vec<&(usize, usize)> = out.cut.iter().filter(|c| wanted(c.0)).collect();
+    for (p, lost) in &cut {
+        eprintln!("page {p} is too long: its last {lost} characters were not read");
+    }
     let empty: Vec<&usize> = out.empty.iter().filter(|&&p| wanted(p)).collect();
     for p in &empty {
         eprintln!("page {p} has no text (may be blank or scanned)");
@@ -84,8 +95,14 @@ fn run(args: Args, to: &mut impl Write) -> Result<std::io::Result<()>, String> {
             for (p, at) in &missing {
                 writeln!(to, "p{p} offset {at}")?;
             }
-            writeln!(to, "{} characters unaccounted for", missing.len())?;
+            for (p, lost) in &cut {
+                writeln!(to, "p{p} {lost} characters past the limit")?;
+            }
+            writeln!(to, "{} characters unaccounted for", missing.len() + cut.iter().map(|c| c.1).sum::<usize>())?;
         } else if args.removed {
+            for (p, lost) in &cut {
+                writeln!(to, "p{p} too long: {lost} characters not read")?;
+            }
             for r in &removed {
                 let why = match r.reason {
                     Reason::Header => "header",
@@ -133,8 +150,88 @@ fn run(args: Args, to: &mut impl Write) -> Result<std::io::Result<()>, String> {
     Ok(written)
 }
 
+/// `shot <file> --page N [--sentence K] [--size WxH] [--zoom F] [--click] [--at x,y] [--keys rrl] [--dark] out.png`:
+/// for checking the window's drawing and clicks. Not for users, so not in the usage line.
+/// With no file, the window is pictured as it starts.
+fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
+    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, out: PathBuf::new(), play: None };
+    let mut files = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().and_then(|v| v.to_str());
+        match a.to_str() {
+            Some("--page") => out.page = value()?.parse().ok().filter(|&p| p > 0)?,
+            Some("--sentence") => out.sentence = Some(value()?.parse().ok()?),
+            Some("--zoom") => out.zoom = value()?.parse().ok()?,
+            Some("--keys") => out.keys = value()?.into(),
+            Some("--size") => {
+                let (w, h) = value()?.split_once('x')?;
+                out.size = (w.parse().ok()?, h.parse().ok()?);
+            }
+            Some("--click") => out.click = true,
+            Some("--at") => {
+                let (x, y) = value()?.split_once(',')?;
+                out.at = Some((x.parse().ok()?, y.parse().ok()?));
+            }
+            Some("--dark") => out.dark = true,
+            Some("--light") => out.light = true,
+            _ => files.push(PathBuf::from(a)),
+        }
+    }
+    out.out = files.pop()?;
+    let file = files.pop();
+    Some((file, out))
+}
+
+/// `play <file> --page N [--sentence K] --seconds S [--speed X] [--early] [--do 3:s,5:p] [--size WxH] [--dark] out.png`:
+/// reads aloud at no volume, logging each sentence as it starts. For testing; not for users.
+fn play(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
+    let mut play = ui::Play { seconds: 10.0, speed: 1.0, early: false, actions: vec![] };
+    let mut rest = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().and_then(|v| v.to_str());
+        match a.to_str() {
+            Some("--seconds") => play.seconds = value()?.parse().ok()?,
+            Some("--speed") => play.speed = value()?.parse().ok()?,
+            Some("--early") => play.early = true,
+            Some("--do") => {
+                for step in value()?.split(',') {
+                    let (at, what) = step.split_once(':')?;
+                    play.actions.push((at.parse().ok()?, what.chars().next()?));
+                }
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let (file, mut shot) = shot(&rest)?;
+    shot.play = Some(play);
+    Some((file, shot))
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    // One core is already ten times faster than speech; more only burns battery. Set here, before
+    // any thread starts, which is what makes changing the environment safe.
+    unsafe { std::env::set_var("RAYON_NUM_THREADS", "1") };
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match raw.first().map(|a| a.to_string_lossy()).as_deref() {
+        // Finder and `open` start the app with nothing, or with flags of their own.
+        None => return ui::run(None, None),
+        Some(a) if a.starts_with('-') => return ui::run(None, None),
+        Some("open") if raw.len() == 2 => return ui::run(Some(PathBuf::from(&raw[1])), None),
+        Some("shot") => {
+            if let Some((file, shot)) = shot(&raw[1..]) {
+                return ui::run(file, Some(shot));
+            }
+        }
+        Some("play") => {
+            if let Some((file, shot)) = play(&raw[1..]) {
+                return ui::run(file, Some(shot));
+            }
+        }
+        _ => {}
+    }
+    let args: Vec<String> = raw.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let mut to = std::io::BufWriter::new(std::io::stdout().lock());
     let result = parse(&args).and_then(|a| run(a, &mut to));
     let message = match result {
@@ -173,6 +270,7 @@ mod tests {
         let path = std::env::var("MURMUR_READER_SAMPLE").expect("set MURMUR_READER_SAMPLE to a PDF");
         let doc = pdf::Document::open(path.as_ref()).unwrap();
         let pages: Vec<_> = (0..doc.pages()).map(|i| doc.capture(i)).collect();
-        assert_eq!(layout::unaccounted(&pages, &layout::layout(&pages)), []);
+        let out = layout::layout(&pages);
+        assert_eq!((layout::unaccounted(&pages, &out), &out.cut[..]), (vec![], &[][..]));
     }
 }
