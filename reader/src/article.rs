@@ -55,6 +55,9 @@ pub struct Article {
 pub enum Block {
     Heading { level: u8, runs: Vec<Run> },
     Paragraph { runs: Vec<Run> },
+    /// A paragraph set small: the caption of a table or a figure of words, or with `label` the
+    /// name over a part of one.
+    Note { label: bool, runs: Vec<Run> },
     Item { depth: u8, number: Option<u32>, runs: Vec<Run> },
     Quote { depth: u8, runs: Vec<Run> },
     Code { text: String },
@@ -80,6 +83,9 @@ pub struct Picture {
 pub struct Row {
     pub header: bool,
     pub cells: Vec<Vec<Run>>,
+    /// How many columns and rows each cell covers and how it is aligned (`r`, `c` or nothing):
+    /// empty when none of them differs from a plain cell.
+    pub shape: Vec<(u8, u8, &'static str)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -350,7 +356,10 @@ pub fn read(v: &Value) -> Article {
         let depth = number("d").min(8) as u8;
         let block = match x.get("t").and_then(Value::as_str).unwrap_or("") {
             "h" => Block::Heading { level: number("l").clamp(1, 6) as u8, runs: b.runs(x.get("r")) },
-            "p" => Block::Paragraph { runs: b.runs(x.get("r")) },
+            "p" => match x.get("as").and_then(Value::as_str) {
+                Some(class @ ("cap" | "label")) => Block::Note { label: class == "label", runs: b.runs(x.get("r")) },
+                _ => Block::Paragraph { runs: b.runs(x.get("r")) },
+            },
             "li" => Block::Item { depth, number: x.get("n").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()), runs: b.runs(x.get("r")) },
             "q" => Block::Quote { depth, runs: b.runs(x.get("r")) },
             "code" => Block::Code { text: b.string(x.get("x"), true).trim_matches('\n').trim_end().to_string() },
@@ -364,7 +373,11 @@ pub fn read(v: &Value) -> Article {
                 for r in x.get("rows").and_then(Value::as_array).into_iter().flatten().take(ROWS) {
                     let cells: Vec<Vec<Run>> = r.get("c").and_then(Value::as_array).into_iter().flatten().take(CELLS).map(|c| b.runs(Some(c))).collect();
                     if cells.iter().any(|c| !c.is_empty()) {
-                        rows.push(Row { header: r.get("h").and_then(Value::as_bool) == Some(true), cells });
+                        let mut shape: Vec<_> = r.get("s").and_then(Value::as_array).into_iter().flatten().take(cells.len()).map(cell_shape).collect();
+                        if shape.iter().all(|s| *s == (1, 1, "")) {
+                            shape.clear();
+                        }
+                        rows.push(Row { header: r.get("h").and_then(Value::as_bool) == Some(true), cells, shape });
                     }
                 }
                 Block::Table { rows }
@@ -377,7 +390,7 @@ pub fn read(v: &Value) -> Article {
             _ => continue,
         };
         let empty = match &block {
-            Block::Heading { runs, .. } | Block::Paragraph { runs } | Block::Item { runs, .. } | Block::Quote { runs, .. } => runs.is_empty(),
+            Block::Heading { runs, .. } | Block::Paragraph { runs } | Block::Note { runs, .. } | Block::Item { runs, .. } | Block::Quote { runs, .. } => runs.is_empty(),
             Block::Code { text } => text.is_empty(),
             Block::Table { rows } => rows.is_empty(),
             Block::Image(p) => p.file.is_empty() && p.src.is_empty() && p.alt.is_empty() && p.caption.is_empty(),
@@ -452,11 +465,18 @@ pub fn json(a: &Article) -> Value {
         .map(|b| match b {
             Block::Heading { level, runs } => json!({"t": "h", "l": level, "r": runs_json(runs)}),
             Block::Paragraph { runs } => json!({"t": "p", "r": runs_json(runs)}),
+            Block::Note { label, runs } => json!({"t": "p", "as": if *label { "label" } else { "cap" }, "r": runs_json(runs)}),
             Block::Item { depth, number, runs } => json!({"t": "li", "d": depth, "n": number, "r": runs_json(runs)}),
             Block::Quote { depth, runs } => json!({"t": "q", "d": depth, "r": runs_json(runs)}),
             Block::Code { text } => json!({"t": "code", "x": text}),
             Block::Image(p) => json!({"t": "img", "f": p.file, "alt": p.alt, "w": p.w, "h": p.h, "c": runs_json(&p.caption)}),
-            Block::Table { rows } => json!({"t": "table", "rows": rows.iter().map(|r| json!({"h": r.header, "c": r.cells.iter().map(|c| runs_json(c)).collect::<Vec<_>>()})).collect::<Vec<_>>()}),
+            Block::Table { rows } => json!({"t": "table", "rows": rows.iter().map(|r| {
+                let mut row = json!({"h": r.header, "c": r.cells.iter().map(|c| runs_json(c)).collect::<Vec<_>>()});
+                if !r.shape.is_empty() {
+                    row["s"] = r.shape.iter().map(|s| json!([s.0, s.1, s.2])).collect();
+                }
+                row
+            }).collect::<Vec<_>>()}),
             Block::Maths { maths } => json!({"t": "math", "m": maths_json(maths)}),
             Block::Rule => json!({"t": "hr"}),
         })
@@ -502,7 +522,7 @@ fn parts(a: &Article) -> (Vec<u16>, Vec<Part<'_>>) {
     add(Place::Byline, a.byline.clone(), NONE);
     for (i, b) in a.blocks.iter().enumerate() {
         match b {
-            Block::Heading { runs, .. } | Block::Paragraph { runs } | Block::Item { runs, .. } | Block::Quote { runs, .. } => add(Place::Block(i), joined(runs), runs),
+            Block::Heading { runs, .. } | Block::Paragraph { runs } | Block::Note { runs, .. } | Block::Item { runs, .. } | Block::Quote { runs, .. } => add(Place::Block(i), joined(runs), runs),
             Block::Code { text } => add(Place::Block(i), text.clone(), NONE),
             Block::Image(p) => add(Place::Block(i), joined(&p.caption), &p.caption),
             Block::Maths { maths } => add(Place::Block(i), maths.text().to_string(), NONE),
@@ -530,6 +550,73 @@ fn footnote(r: &Run) -> bool {
     let marks = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || ",*†‡§–- ".contains(c));
     let bracketed = t.strip_prefix('[').and_then(|t| t.strip_suffix(']')).is_some_and(marks);
     short && r.maths.is_none() && ((r.sup && (bracketed || (r.href.is_some() && marks(t)))) || (r.href.is_some() && bracketed))
+}
+
+/// A cell's `[columns, rows, alignment]`, held within reason.
+fn cell_shape(v: &Value) -> (u8, u8, &'static str) {
+    let n = |i: usize| v.get(i).and_then(Value::as_u64).unwrap_or(1).clamp(1, 50) as u8;
+    let align = match v.get(2).and_then(Value::as_str) {
+        Some("r") => "r",
+        Some("c") => "c",
+        _ => "",
+    };
+    (n(0), n(1), align)
+}
+
+fn plain_runs(runs: &[Run]) -> String {
+    runs.iter().map(|r| r.text.as_str()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The article's writing: its paragraphs, items and quotes that are sentences, so that the labels
+/// and values of a chart read as text do not count for anything.
+fn prose(a: &Article) -> Vec<String> {
+    let sentence = |t: &String| {
+        let (words, long) = (t.split(' ').count(), t.chars().count());
+        let end = t.trim_end_matches(['"', '\u{201d}', '\u{300d}', '\u{300f}', '\u{ff09}', ')']);
+        // Writing with few spaces in it (Chinese, Japanese, Thai) cannot be counted by words.
+        let unspaced = long >= 20 && (words - 1) * 10 < long && t.chars().filter(|&c| c > '\u{24f}' && !('\u{2000}'..='\u{206f}').contains(&c)).count() * 2 > long;
+        (long >= 60 && words >= 8) || (words >= 5 && end.ends_with(['.', '!', '?'])) || end.ends_with(['\u{3002}', '\u{ff01}', '\u{ff1f}']) || unspaced
+    };
+    let runs = a.blocks.iter().filter_map(|b| match b {
+        Block::Paragraph { runs } | Block::Note { runs, .. } | Block::Item { runs, .. } | Block::Quote { runs, .. } => Some(plain_runs(runs)),
+        _ => None,
+    });
+    runs.filter(sentence).collect()
+}
+
+/// All of an article's running text.
+fn text(a: &Article) -> Vec<String> {
+    let runs = a.blocks.iter().filter_map(|b| match b {
+        Block::Heading { runs, .. } | Block::Paragraph { runs } | Block::Note { runs, .. } | Block::Item { runs, .. } | Block::Quote { runs, .. } => Some(plain_runs(runs)),
+        _ => None,
+    });
+    runs.filter(|t| !t.is_empty()).collect()
+}
+
+/// Whether a second reading of the page still has the writing of the first.
+pub fn keeps(first: &Article, second: &Article) -> bool {
+    let mut all = prose(second);
+    all.extend(second.blocks.iter().filter_map(|b| if let Block::Image(p) = b { Some(plain_runs(&p.caption)) } else { None }));
+    let mut before = prose(first);
+    // Nothing that counts as writing: all the text is compared.
+    if before.is_empty() {
+        before = text(first);
+        all.extend(text(second));
+    }
+    let all = all.join(" ");
+    let (mut total, mut kept) = (0, 0);
+    for t in before {
+        total += t.len();
+        kept += if all.contains(&t) { t.len() } else { 0 };
+    }
+    !second.blocks.is_empty() && kept * 10 >= total * 9
+}
+
+/// Whether a copy fetched again has so much less than the saved one that the saved one is better.
+pub fn gives_less(old: &Article, new: &Article) -> bool {
+    let written = !prose(old).is_empty();
+    let size = |a: &Article| if written { prose(a) } else { text(a) }.iter().map(String::len).sum::<usize>();
+    (new.maybe_cut && !old.maybe_cut) || size(new) * 2 < size(old)
 }
 
 /// The text of a part as it is cut and spoken: the same length in bytes, with footnote marks
@@ -627,7 +714,12 @@ pub fn sentences(a: &Article) -> (Output, Page) {
             }
             _ => 0.4,
         };
-        for (i, (r, say)) in made.into_iter().enumerate() {
+        // As for a PDF: the figure is named, then its caption is read.
+        let figure = matches!(block, Block::Image(_)) && !p.text.trim_start().to_ascii_lowercase().starts_with("fig");
+        for (i, (r, mut say)) in made.into_iter().enumerate() {
+            if i == 0 && figure && !say.is_empty() {
+                say = format!("Figure. {say}");
+            }
             let rest = match () {
                 _ if heading => 0.55,
                 _ if i == last => whole_rest,
@@ -797,6 +889,24 @@ fn draw_runs(runs: &[Run], spans: &Spans, out: &mut String) {
 
 /// The whole page shown for an article: our elements around escaped text, no script, no inline
 /// style, pictures only by our own names, and a policy that lets nothing else in.
+/// The list beside the article: the top level of its headings, one level more if that is too few,
+/// and nothing if it is still too few to be worth a list. Each names its place in `sections`, which
+/// is all a press of it says. Outside the sentences, so never read aloud.
+fn draw_contents(sections: &[Section], out: &mut String) {
+    let deep = if sections.iter().filter(|s| s.level <= 1).count() < 3 { 2 } else { 1 };
+    let shown: Vec<(usize, &Section)> = sections.iter().enumerate().filter(|(_, s)| s.level <= deep).collect();
+    if shown.len() < 3 {
+        return;
+    }
+    out.push_str("<nav class=\"toc\" aria-label=\"Table of Contents\"><h2><svg viewBox=\"0 0 18 18\" aria-hidden=\"true\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"><path d=\"M7 4h9M7 9h9M7 14h9M2.5 3v3M2 8h1.5L2 10h1.5M2 12.5h1.5v3H2\"/></svg>Table of Contents</h2><ol>");
+    for (i, s) in shown {
+        out.push_str(&format!("<li><a href=\"#\" data-c=\"{i}\">"));
+        escape(&s.title, out);
+        out.push_str("</a></li>");
+    }
+    out.push_str("</ol></nav>\n");
+}
+
 pub fn html(a: &Article, made: &Output) -> String {
     let (_, parts) = parts(a);
     // Each part's sentences, in bytes of its text.
@@ -818,7 +928,9 @@ pub fn html(a: &Article, made: &Output) -> String {
     escape(&a.lang, &mut out);
     out.push_str("\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src murmur-article:; style-src murmur-article:\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><link rel=\"stylesheet\" href=\"murmur-article:article.css\"><title>");
     escape(&a.title, &mut out);
-    out.push_str("</title></head><body><article>\n");
+    out.push_str("</title></head><body>");
+    draw_contents(&sections(a, made), &mut out);
+    out.push_str("<article>\n");
     let simple = |place, text: &str, out: &mut String| {
         let run = [Run { text: text.to_string(), ..Default::default() }];
         draw_runs(&run, &spans(place), out);
@@ -887,6 +999,11 @@ pub fn html(a: &Article, made: &Output) -> String {
                 draw_runs(runs, &s, &mut out);
                 out.push_str("</p>\n");
             }
+            Block::Note { label, runs } => {
+                out.push_str(if *label { "<p class=\"label\">" } else { "<p class=\"caption\">" });
+                draw_runs(runs, &s, &mut out);
+                out.push_str("</p>\n");
+            }
             Block::Item { number, runs, .. } => {
                 let value = number.map_or(String::new(), |n| format!(" value=\"{n}\""));
                 out.push_str(&format!("<li{value}>"));
@@ -930,7 +1047,17 @@ pub fn html(a: &Article, made: &Output) -> String {
                     let tag = if row.header { "th" } else { "td" };
                     out.push_str("<tr>");
                     for (c, cell) in row.cells.iter().enumerate() {
-                        out.push_str(&format!("<{tag}>"));
+                        let (across, down, align) = row.shape.get(c).copied().unwrap_or((1, 1, ""));
+                        out.push_str(&format!("<{tag}"));
+                        for (name, n) in [("colspan", across), ("rowspan", down)] {
+                            if n > 1 {
+                                out.push_str(&format!(" {name}=\"{n}\""));
+                            }
+                        }
+                        if !align.is_empty() {
+                            out.push_str(&format!(" class=\"{align}\""));
+                        }
+                        out.push('>');
                         draw_runs(cell, &spans(Place::Cell(i, r, c)), &mut out);
                         out.push_str(&format!("</{tag}>"));
                     }
@@ -1117,6 +1244,62 @@ mod tests {
         let names = block_names(&a, &out);
         assert_eq!(names.len(), out.sentences.len());
         assert!(start.elapsed().as_millis() < 1000, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_second_reading_must_keep_the_writing_of_the_first() {
+        let page = |texts: &[&str], cut: bool| read(&json!({"article": 0, "cut": cut, "blocks": texts.iter().map(|t| json!({"t": "p", "r": [{"x": t}]})).collect::<Vec<_>>()}));
+        let story = "The keeper walked down to the river and counted every one of the boats twice.";
+        let other = "To go on reading you need an account with us, which is free and takes a minute.";
+        let full = page(&["51.9%", "Lower is better", story, other], false);
+        let clean = page(&[story, other], false);
+        assert!(keeps(&full, &clean) && !gives_less(&full, &clean));
+        assert!(!keeps(&full, &page(&[other, other], false)));
+        assert!(gives_less(&full, &page(&["Sign in."], false)));
+        assert!(gives_less(&full, &page(&[story, other], true)));
+    }
+
+    #[test]
+    fn writing_without_spaces_counts() {
+        let page = |texts: &[&str]| read(&json!({"blocks": texts.iter().map(|t| json!({"t": "p", "r": [{"x": t}]})).collect::<Vec<_>>()}));
+        let day = "守夜人沿着河边慢慢走下去，把每一条船都仔细数了两遍，然后才回到家里。";
+        let next = "他点起灯来写下当天的日记，说第七号船从早上起就一直没有回到码头来。";
+        let full = page(&[day, next, day, next]);
+        assert!(keeps(&full, &full) && !keeps(&full, &page(&["没有了"])));
+        assert!(gives_less(&full, &page(&["请先登录。"])) && !gives_less(&full, &full));
+        // No sentences at all: all the text is compared.
+        let labels = page(&["Boats", "Rivers", "Keepers"]);
+        assert!(keeps(&labels, &labels) && !keeps(&labels, &page(&["Sign in"])));
+        assert!(gives_less(&labels, &page(&["Sign"])) && !gives_less(&labels, &labels));
+    }
+
+    #[test]
+    fn cells_keep_their_spans_and_alignment() {
+        let v = json!({"v": 1, "blocks": [{"t": "table", "rows": [
+            {"h": true, "c": [[{"x": "Pair"}], [{"x": "Tall"}]], "s": [[2, 1, "c"], [1, 9000, "nonsense"]]},
+            {"c": [[{"x": "1"}], [{"x": "2"}]]}]}]});
+        let a = read(&v);
+        let again = read(&json(&a));
+        assert_eq!(a.blocks, again.blocks);
+        let (made, _) = sentences(&a);
+        let page = html(&a, &made);
+        assert!(page.contains("<th colspan=\"2\" class=\"c\">") && page.contains("<th rowspan=\"50\">") && page.contains("<td>"), "{page}");
+    }
+
+    #[test]
+    fn contents_list_the_top_headings_when_there_are_enough() {
+        let h = |l: u8, t: &str| serde_json::json!({"t": "h", "l": l, "r": [{"x": t}]});
+        let p = serde_json::json!({"t": "p", "r": [{"x": "Words to read here."}]});
+        let page = |blocks: Vec<serde_json::Value>| {
+            let a = read(&serde_json::json!({"blocks": blocks}));
+            html(&a, &sentences(&a).0)
+        };
+        let two = page(vec![h(2, "One"), p.clone(), h(2, "Two"), p.clone()]);
+        assert!(!two.contains("class=\"toc\""));
+        let three = page(vec![h(2, "One <b>"), p.clone(), h(3, "Under"), p.clone(), h(2, "Two"), p.clone(), h(2, "Three"), p.clone()]);
+        assert!(three.contains("data-c=\"0\">One &lt;b&gt;</a>") && three.contains("data-c=\"2\">Two") && !three.contains(">Under</a>"));
+        let deeper = page(vec![h(2, "One"), p.clone(), h(3, "Under"), p.clone(), h(3, "More"), p.clone()]);
+        assert!(deeper.contains("data-c=\"1\">Under"));
     }
 
     #[test]

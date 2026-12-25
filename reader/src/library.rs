@@ -87,6 +87,27 @@ pub fn restore<'a>(saved: &Saved, on_page: impl IntoIterator<Item = (usize, &'a 
     best.map(|b| b.2)
 }
 
+const LOOK_BACK: usize = 200;
+
+/// The saved place in a new copy of an article: at the marked sentence if it is still there, else
+/// at the nearest one before it that is, else as far through the text. Never back to the start of a
+/// long read just because one sentence went.
+pub fn carry(saved: &Saved, old: &[(usize, String)], new: &[(usize, String)]) -> Saved {
+    let found = |s: &Saved| restore(s, new.iter().map(|(at, show)| (*at, show.as_str())));
+    let was = restore(saved, old.iter().map(|(at, show)| (*at, show.as_str()))).unwrap_or_else(|| old.partition_point(|(at, _)| *at <= saved.at).saturating_sub(1));
+    let k = found(saved).or_else(|| {
+        // Short ones ("Lower is better") are found in too many places to say where this is.
+        // Only those near by: further back says less, and a long text would be searched for long.
+        old.get(was.saturating_sub(LOOK_BACK)..was)?.iter().rev().filter(|(_, show)| show.chars().count() >= 20).find_map(|(at, show)| found(&Saved { at: *at, snippet: snippet(show), ..saved.clone() }))
+    });
+    let k = k.unwrap_or_else(|| {
+        let length = |list: &[(usize, String)]| list.last().map_or(0, |x| x.0);
+        let at = saved.at.min(length(old)) as u128 * length(new) as u128 / length(old).max(1) as u128;
+        new.partition_point(|x| x.0 as u128 <= at).saturating_sub(1).max(usize::from(saved.at > 0).min(new.len().saturating_sub(1)))
+    });
+    new.get(k).map_or_else(|| saved.clone(), |(at, show)| Saved { page: 1, at: *at, snippet: snippet(show), looked: saved.looked })
+}
+
 /// The page to open a saved place at, should the document now have fewer.
 pub fn page_within(page: usize, pages: usize) -> usize {
     page.clamp(1, pages.max(1))
@@ -172,6 +193,20 @@ impl Book {
         } else {
             format!("Recovered book {}", &self.id[..8])
         }
+    }
+}
+
+/// Exchanges two folders at once.
+fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    unsafe extern "C" {
+        fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: std::ffi::c_uint) -> std::ffi::c_int;
+    }
+    const RENAME_SWAP: std::ffi::c_uint = 2;
+    let c = |p: &Path| std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).map_err(io::Error::other);
+    let (a, b) = (c(a)?, c(b)?);
+    match unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -646,6 +681,16 @@ impl Library {
     /// Saves a fetched article under its address: written to a folder of its own beside, then
     /// renamed into place. One already there is kept, and its id given. Returns whether it is new.
     pub fn add_article(&self, url: &str, article: &Article, images: &[(String, Vec<u8>)]) -> Result<(String, bool), Failure> {
+        self.put_article(url, article, images, false)
+    }
+
+    /// Saves a new copy over an article already here, which stands untouched until the new one is
+    /// whole. Its place in the library, its reading position and progress are kept.
+    pub fn replace_article(&self, url: &str, article: &Article, images: &[(String, Vec<u8>)]) -> Result<(String, bool), Failure> {
+        self.put_article(url, article, images, true)
+    }
+
+    fn put_article(&self, url: &str, article: &Article, images: &[(String, Vec<u8>)], replace: bool) -> Result<(String, bool), Failure> {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let id = article_id(url);
         let lock = self.lock().map_err(unwritable)?;
@@ -653,7 +698,7 @@ impl Library {
         let mut index = self.read(&lock).map_err(unwritable)?;
         let place = self.file(&id, ARTICLE);
         let listed = index["books"].as_array().is_some_and(|b| b.iter().any(|b| b.get("id").and_then(Value::as_str) == Some(&id)));
-        if listed && there(&place, ARTICLE) {
+        if listed && there(&place, ARTICLE) && !replace {
             return Ok((id, false));
         }
         let temporary = self.books_dir().join(format!(".article-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
@@ -668,9 +713,12 @@ impl Library {
                 put(name, bytes)?;
             }
             put("article.json", &serde_json::to_vec(&article::json(article))?)?;
-            if place.is_dir() {
-                // A folder under this name without its article, or without its entry.
-                fs::remove_dir_all(&place)?;
+            if fs::symlink_metadata(&place).is_ok_and(|m| m.is_dir()) {
+                // In one step, so that there is never a moment without a whole article. The old
+                // one is left under the new one's temporary name, to be removed or swept.
+                swap(&temporary, &place)?;
+                let _ = fs::remove_dir_all(&temporary);
+                return Ok(());
             }
             fs::rename(&temporary, &place)
         })();
@@ -679,8 +727,13 @@ impl Library {
             return Err(unwritable(e));
         }
         let books = index["books"].as_array_mut().expect("checked when read");
-        if !listed {
-            let title = if article.title.is_empty() { article.site.as_str() } else { &article.title };
+        let title = if article.title.is_empty() { article.site.as_str() } else { &article.title };
+        if let Some(b) = books.iter_mut().find(|b| b.get("id").and_then(Value::as_str) == Some(&id)) {
+            (b["title"], b["site"], b["minutes"]) = (title.into(), article.site.as_str().into(), article::minutes(article).0.into());
+            // The picture on its card is made again.
+            let _ = fs::remove_file(self.cover(&id));
+            self.covered(&id);
+        } else {
             books.push(json!({"id": id, "extension": ARTICLE, "title": title, "name": url, "url": url, "site": article.site,
                 "minutes": article::minutes(article).0, "pages": 1, "added": now(), "opened": 0, "progress": 0.0}));
         }
@@ -1080,6 +1133,23 @@ pub mod tests {
         fs::remove_file(root.join("index.json")).unwrap();
         let again = library.books().unwrap().remove(0);
         assert_eq!((again.extension.as_str(), again.title.as_str(), again.url.as_str(), again.site.as_str(), again.minutes), ("article", "Story", "https://a.example/x", "Site", 1));
+        // Fetched again: the new words, the same place.
+        let newer = article::read(&json!({"url": "https://a.example/x", "title": "Story retold", "site": "Site",
+            "blocks": [{"t": "p", "r": [{"x": "Other words to read."}]}]}));
+        library.add_article("https://a.example/x", &article, &images).unwrap();
+        library.set_position(&id, &Saved { page: 1, at: 7, snippet: "read.".into(), looked: false }, 0.5).unwrap();
+        // A save that cannot be written leaves the old one as it was.
+        let books = root.join("library");
+        fs::set_permissions(&books, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(library.replace_article("https://a.example/x", &newer, &[]).is_err());
+        fs::set_permissions(&books, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(library.load_article(&id).unwrap().title, "Story");
+        library.replace_article("https://a.example/x", &newer, &[]).unwrap();
+        let book = library.book(&id).unwrap();
+        assert_eq!((book.title.as_str(), book.progress, book.position.map(|p| p.at)), ("Story retold", 0.5, Some(7)));
+        assert_eq!(library.load_article(&id).unwrap().title, "Story retold");
+        assert!(!library.file(&id, ARTICLE).join("0.png").exists());
+        assert_eq!(fs::read_dir(&books).unwrap().count(), 1);
         // An unfinished save is swept, and a link there is not followed.
         let left = root.join("library/.article-1-1");
         fs::create_dir(&left).unwrap();
@@ -1098,4 +1168,24 @@ pub mod tests {
         assert!(library.books().unwrap().is_empty());
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn the_place_is_carried_to_a_new_copy() {
+        let list = |texts: &[&str]| texts.iter().enumerate().map(|(i, t)| (i * 100, t.to_string())).collect::<Vec<_>>();
+        let old = list(&["The first sentence of the story.", "The second sentence of the story.", "Lower is better", "Axis label nineteen", "The last sentence of the story."]);
+        let new = list(&["A new opening that was not there.", "The first sentence of the story.", "The second sentence of the story.", "The last sentence of the story."]);
+        let saved = |i: usize| Saved { page: 1, at: old[i].0, snippet: snippet(&old[i].1), looked: false };
+        assert_eq!(carry(&saved(4), &old, &new).at, new[3].0);
+        // Gone with the chart: the sentence before it that stayed.
+        assert_eq!(carry(&saved(3), &old, &new).at, new[2].0);
+        // Nothing of the old copy is left: as far through, never the start.
+        let other = list(&["Entirely different words one.", "Entirely different words two.", "Entirely different words three."]);
+        assert_eq!(carry(&saved(2), &old, &other).at, other[1].0);
+        assert_eq!(carry(&saved(1), &old, &other).at, other[1].0);
+        // A sentence that stayed, but too far back to be looked for: as far through instead.
+        let long = (0..500).map(|i| (i * 100, format!("Old sentence number {i} of the long story."))).collect::<Vec<_>>();
+        let kept = list(&["Old sentence number 0 of the long story.", "New words in the middle of it all.", "New words at the end of the story."]);
+        assert_eq!(carry(&Saved { page: 1, at: long[450].0, snippet: snippet(&long[450].1), looked: false }, &long, &kept).at, kept[1].0);
+    }
+
 }

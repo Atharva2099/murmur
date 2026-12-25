@@ -67,6 +67,7 @@ reader/src/
 ├── glider.rs    milestone 3: the column of ticks and its list, and their looks
 ├── fetch.rs     milestone 4: the hidden fetch of a link and its pictures
 ├── article.js   milestone 4: finds the article in the fetched page
+├── figures.js   milestone 4: finds the drawn figures to photograph in that page
 ├── article.rs   milestone 4: checks what was found, and writes our own page from it
 ├── web.rs       milestone 4: the locked-down page view
 ├── page.js      milestone 4: marks, scrolls and reports clicks in that view
@@ -157,6 +158,14 @@ Pages behind a login or paywall may come through cut short: the app has no login
 **Done when:** ten real articles from different sites read correctly; hostile pages are cleaned or refused; nothing is fetched except the link that was added and what its page needs; and WebKit's memory is measured and given back when the article is closed.
 
 **Measured (25 December 2026):** with a Wikipedia article open the app used 158 MB, and WebKit's processes 83 MB more. After going home the app used 51 MB, and of WebKit only an idle 13 MB process was left until the app is quit. PDFs and the home page start none of it.
+
+**Looks and figures (added after the first try, to match Safari's Reader):**
+
+- The article sits on a card, in the system font, with a numbered table of contents beside it when the window is wide enough. The ticks stay.
+- Figures drawn with HTML, SVG or a canvas are photographed while the page is fetched, light and at double size, and only their caption and whole sentences are read. The page needs a window for that: it is transparent, far off screen, takes no focus or clicks, and is closed with the fetch.
+- That uses two private WebKit calls, each only if WebKit has it: one for double size, one so a hidden page still draws. Without them figures may fall back to their text.
+- A figure with tabs shows only its first tab.
+- "Fetch Again" replaces a saved article in one step and keeps the place. If the page now gives much less, the saved copy is kept.
 
 ### 5. EPUB
 Parser and contents, shown in the view made for articles.

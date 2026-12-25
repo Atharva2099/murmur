@@ -8,8 +8,10 @@ use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowLevel, NSWindowStyleMask};
 use objc2_foundation::*;
 use objc2_web_kit::*;
+use std::thread::JoinHandle;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const READABILITY: &str = include_str!("../vendor/readability/Readability.js");
 const CONVERT: &str = include_str!("article.js");
+const FIGURES: &str = include_str!("figures.js");
 /// Run in the page before its own script: a hidden page must make no sound and open no line out.
 const QUIET: &str = "for (const k of ['speechSynthesis','SpeechSynthesisUtterance','AudioContext','webkitAudioContext','Audio','RTCPeerConnection','webkitRTCPeerConnection']) try { Object.defineProperty(window, k, {value: undefined, writable: false, configurable: false}); } catch (e) {}";
 
@@ -33,6 +36,15 @@ const AT_ONCE: usize = 6;
 const PICTURE_MOST: usize = 10 << 20;
 const PICTURES_MOST: usize = 60 << 20;
 const PICTURES_TIME: Duration = Duration::from_secs(20);
+/// How long drawn figures are photographed for; what is not done by then stays as text.
+const SHOTS_TIME: Duration = Duration::from_secs(20);
+/// Where a photographed figure stands in the article until it is given its file.
+const SHOT: &str = "https://murmur-shot.invalid/";
+// Pages are read at the width of a laptop's window, so that they show what they show there.
+const READ: f64 = 1200.0;
+const WIDE: f64 = 900.0;
+const TALL: f64 = 1000.0;
+const TALLEST: f64 = 3000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Progress {
@@ -97,8 +109,27 @@ struct State {
     previous: usize,
     best: Option<(Article, usize, usize)>,
     pictures: Option<Pictures>,
+    shooting: Option<Shooting>,
+    /// Holds the view while it photographs: a page in no window is never painted.
+    stage: Option<Retained<NSWindow>>,
+    /// Photographs of figures: PNG bytes by number.
+    shots: HashMap<usize, Vec<u8>>,
     report: Report,
     done: Done,
+}
+
+/// The page is kept a while longer to photograph the figures it drew.
+struct Shooting {
+    /// The article as first read, should reading it again not work out.
+    article: Article,
+    /// Each one taken: its number, size in points, and the PNG being made of it.
+    taken: Vec<(usize, u32, u32, JoinHandle<Option<Vec<u8>>>)>,
+    count: usize,
+    /// Every figure has been tried.
+    looked: bool,
+    since: Instant,
+    /// Asked for the article again, with the photographs in place of their figures.
+    again: bool,
 }
 
 struct Pictures {
@@ -133,8 +164,15 @@ pub fn start(mtm: MainThreadMarker, source: Source, local: bool, report: impl Fn
         config.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::All);
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(QUIET), WKUserScriptInjectionTime::AtDocumentStart, false);
         config.userContentController().addUserScript(&script);
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1200.0, 900.0));
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(READ, TALL));
         let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
+        // Figures are photographed as on a light page, at two pixels to the point. The scale, and
+        // below the occlusion switch, are private to WebKit: each is asked for only if it is there,
+        // and without them pictures come out at one pixel to the point, or blank and so as text.
+        view.setAppearance(NSAppearance::appearanceNamed(NSAppearanceNameAqua).as_deref());
+        if msg_send![&*view, respondsToSelector: sel!(_setOverrideDeviceScaleFactor:)] {
+            let _: () = msg_send![&*view, _setOverrideDeviceScaleFactor: 2.0f64];
+        }
         view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*job)));
         view.setUIDelegate(Some(ProtocolObject::from_ref(&*job)));
         view
@@ -157,6 +195,9 @@ pub fn start(mtm: MainThreadMarker, source: Source, local: bool, report: impl Fn
         previous: 0,
         best: None,
         pictures: None,
+        shooting: None,
+        stage: None,
+        shots: HashMap::new(),
         report: Box::new(report),
         done: Box::new(done),
     });
@@ -206,6 +247,10 @@ define_class!(
             let main = unsafe { action.targetFrame() }.is_some_and(|f| unsafe { f.isMainFrame() });
             let new_window = unsafe { action.targetFrame() }.is_none();
             let local = self.ivars().borrow().as_ref().is_some_and(|s| s.local);
+            // The article is in hand while its figures are photographed: the page stays put.
+            if main && self.ivars().borrow().as_ref().is_some_and(|s| s.shooting.is_some() || s.pictures.is_some()) {
+                return decide.call((WKNavigationActionPolicy::Cancel,));
+            }
             // The page itself goes only where a pasted link could: https, and not to this Mac.
             let allowed = !new_window
                 && !unsafe { action.shouldPerformDownload() }
@@ -233,7 +278,7 @@ define_class!(
             let allow = failure.is_none() && unsafe { answer.canShowMIMEType() };
             decide.call((if allow { WKNavigationResponsePolicy::Allow } else { WKNavigationResponsePolicy::Cancel },));
             if let Some(f) = failure {
-                self.end(Err(f));
+                self.fail_unless_read(f);
             }
         }
 
@@ -266,7 +311,7 @@ define_class!(
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn gone(&self, _view: &WKWebView) {
-            self.end(Err(Failure::Crashed));
+            self.fail_unless_read(Failure::Crashed);
         }
     }
 
@@ -300,6 +345,16 @@ impl Job {
         }
     }
 
+    /// Ends with the failure, unless the article has already been read: then with that.
+    fn fail_unless_read(&self, failure: Failure) {
+        let held = self.ivars().borrow_mut().as_mut().and_then(|s| s.shooting.take());
+        match held {
+            Some(f) => self.take(f.article),
+            None if self.ivars().borrow().as_ref().is_some_and(|s| s.pictures.is_some()) => {}
+            None => self.end(Err(failure)),
+        }
+    }
+
     /// Lets the view go, stops the pictures and tells the caller, once.
     fn end(&self, result: Result<Fetched, Failure>) {
         let Some(mut state) = self.ivars().borrow_mut().take() else { return };
@@ -307,6 +362,7 @@ impl Job {
             let _: () = msg_send![objc2::class!(NSObject), cancelPreviousPerformRequestsWithTarget: self];
         }
         drop_view(state.view.take());
+        drop_stage(state.stage.take());
         if let Some(p) = state.pictures.take() {
             stop_pictures(&p);
         }
@@ -338,6 +394,8 @@ impl Job {
             Read(Retained<WKWebView>, u64),
             Fail(Failure),
             Take(Article),
+            Draw(Article),
+            Reread,
             Pictures(usize, usize, bool),
         }
         let next = {
@@ -346,11 +404,18 @@ impl Job {
             if let Some(p) = &s.pictures {
                 let d = p.shared.lock().unwrap_or_else(|e| e.into_inner());
                 Next::Pictures(d.finished, p.total, d.over || d.finished >= p.total || p.since.elapsed() >= PICTURES_TIME)
+            } else if let Some(f) = &s.shooting {
+                // A figure or a reading that never answers must not hold the article up.
+                match f.since.elapsed() {
+                    t if t >= SHOTS_TIME + Duration::from_secs(8) => Next::Take(s.shooting.take().expect("checked").article),
+                    t if !f.again && (t >= SHOTS_TIME || f.looked && f.taken.iter().all(|x| x.3.is_finished())) => Next::Reread,
+                    _ => Next::Wait,
+                }
             } else if s.view.is_none() {
                 Next::Fail(Failure::Link("That is not a usable link.".into()))
             } else if s.started.elapsed() >= GIVE_UP {
                 match s.best.take() {
-                    Some((a, n, links)) if n >= LEAST && links * 2 <= n => Next::Take(a),
+                    Some((a, n, links)) if n >= LEAST && links * 2 <= n => Next::Draw(a),
                     _ if s.committed.is_none() => Next::Fail(Failure::TimedOut),
                     _ => Next::Fail(Failure::NoArticle),
                 }
@@ -366,6 +431,8 @@ impl Job {
             Next::Wait => {}
             Next::Fail(f) => self.end(Err(f)),
             Next::Take(a) => self.take(a),
+            Next::Draw(a) => self.draw(a),
+            Next::Reread => self.reread(),
             Next::Read(view, document) => self.read(&view, document),
             Next::Pictures(done, total, over) => {
                 self.report(Progress::Pictures { done, total });
@@ -378,16 +445,139 @@ impl Job {
 
     /// Asks the page's copy for its article.
     fn read(&self, view: &WKWebView, document: u64) {
-        let mtm = self.mtm();
-        let body = format!("{READABILITY}\n{CONVERT}");
+        self.ask(view, &format!("{READABILITY}\n{CONVERT}"), move |job, value| job.answered(document, value));
+    }
+
+    /// Runs a script of ours in the page, where the page's own cannot reach it.
+    fn ask(&self, view: &WKWebView, body: &str, then: impl Fn(&Job, Option<String>) + 'static) {
         let job: Retained<Job> = unsafe { Retained::retain(self as *const Job as *mut Job) }.expect("not null");
         let answer = RcBlock::new(move |value: *mut AnyObject, _error: *mut NSError| {
             let value = unsafe { value.as_ref() }.and_then(|v| v.downcast_ref::<NSString>()).filter(|s| s.length() <= MOST_JSON).map(|s| s.to_string());
-            job.answered(document, value);
+            then(&job, value);
         });
         unsafe {
-            view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(&NSString::from_str(&body), None, None, &WKContentWorld::defaultClientWorld(mtm), Some(&answer));
+            view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(&NSString::from_str(body), None, None, &WKContentWorld::defaultClientWorld(self.mtm()), Some(&answer));
         }
+    }
+
+    /// The view, while figures are being photographed: none once the fetch has ended or moved on.
+    fn drawing(&self) -> Option<Retained<WKWebView>> {
+        let state = self.ivars().borrow();
+        let s = state.as_ref()?;
+        s.shooting.as_ref().filter(|f| !f.again)?;
+        s.view.clone()
+    }
+
+    /// The article is settled: its drawn figures are looked for before the page is let go.
+    fn draw(&self, a: Article) {
+        let view = {
+            let mut state = self.ivars().borrow_mut();
+            let Some(s) = state.as_mut() else { return };
+            let Some(view) = s.view.clone() else { return drop(state) };
+            s.shooting = Some(Shooting { article: a, taken: vec![], count: 0, looked: false, since: Instant::now(), again: false });
+            view
+        };
+        self.ask(&view, &format!("const ARG = -1;\n{FIGURES}"), |job, value| {
+            let Some(view) = job.drawing() else { return };
+            let v: serde_json::Value = value.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let count = v.get("count").and_then(serde_json::Value::as_u64).unwrap_or(0).min(40) as usize;
+            if count == 0 {
+                let a = job.ivars().borrow_mut().as_mut().and_then(|s| s.shooting.take()).map(|f| f.article);
+                return a.map_or((), |a| job.take(a));
+            }
+            // Tall enough to hold the tallest whole.
+            let tall = v.get("tallest").and_then(serde_json::Value::as_f64).unwrap_or(0.0) + 120.0;
+            let size = NSSize::new(WIDE, tall.clamp(TALL, TALLEST));
+            view.setFrameSize(size);
+            let stage = stage(job.mtm(), &view, size);
+            if let Some(s) = job.ivars().borrow_mut().as_mut() {
+                s.stage = Some(stage);
+            }
+            if let Some(f) = job.ivars().borrow_mut().as_mut().and_then(|s| s.shooting.as_mut()) {
+                f.count = count;
+            }
+            job.figure(0);
+        });
+    }
+
+    /// Brings one figure into view, then photographs it.
+    fn figure(&self, k: usize) {
+        let Some(view) = self.drawing() else { return };
+        let count = self.ivars().borrow().as_ref().and_then(|s| s.shooting.as_ref()).map_or(0, |f| f.count);
+        if k >= count {
+            // The next tick after the last PNG is made reads the article again.
+            if let Some(f) = self.ivars().borrow_mut().as_mut().and_then(|s| s.shooting.as_mut()) {
+                f.looked = true;
+            }
+            return;
+        }
+        self.ask(&view, &format!("const ARG = {k};\n{FIGURES}"), move |job, value| {
+            let Some(view) = job.drawing() else { return };
+            let v: serde_json::Value = value.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let n = |key: &str| v.get(key).and_then(serde_json::Value::as_f64).filter(|n| n.is_finite());
+            let (Some(x), Some(y), Some(w), Some(h)) = (n("x"), n("y"), n("w"), n("h")) else { return job.figure(k + 1) };
+            job.photograph(&view, k, NSRect::new(NSPoint::new(x, y), NSSize::new(w.min(WIDE), h.min(TALLEST))));
+        });
+    }
+
+    fn photograph(&self, view: &WKWebView, k: usize, rect: NSRect) {
+        let job: Retained<Job> = unsafe { Retained::retain(self as *const Job as *mut Job) }.expect("not null");
+        let done = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
+            if job.drawing().is_none() {
+                return;
+            }
+            if let Some(tiff) = unsafe { image.as_ref() }.and_then(|i| i.TIFFRepresentation()).map(|d| d.to_vec())
+                && let Some(f) = job.ivars().borrow_mut().as_mut().and_then(|s| s.shooting.as_mut())
+            {
+                // Making the PNG takes a while: not on the main thread.
+                let made = std::thread::spawn(move || objc2::rc::autoreleasepool(|_| png(&tiff)));
+                f.taken.push((k, rect.size.width.round() as u32, rect.size.height.round() as u32, made));
+            }
+            job.figure(k + 1);
+        });
+        unsafe {
+            let config = WKSnapshotConfiguration::new(self.mtm());
+            config.setRect(rect);
+            view.takeSnapshotWithConfiguration_completionHandler(Some(&config), &done);
+        }
+    }
+
+    /// Reads the article once more, each photographed figure now a picture in it.
+    fn reread(&self) {
+        let (view, taken) = {
+            let mut state = self.ivars().borrow_mut();
+            let Some(s) = state.as_mut() else { return };
+            let (Some(view), Some(f)) = (s.view.clone(), s.shooting.as_mut()) else { return };
+            if std::mem::replace(&mut f.again, true) {
+                return;
+            }
+            // One that cannot be kept is not put in place of its figure, whose words then stay.
+            let (mut taken, mut held) = (vec![], 0);
+            for (k, w, h, made) in std::mem::take(&mut f.taken) {
+                if made.is_finished()
+                    && let Ok(Some(png)) = made.join()
+                    && png.len() <= PICTURE_MOST
+                    && held + png.len() <= PICTURES_MOST
+                {
+                    held += png.len();
+                    s.shots.insert(k, png);
+                    taken.push((k, w, h));
+                }
+            }
+            (view, taken)
+        };
+        view.setFrameSize(NSSize::new(READ, view.frame().size.height));
+        let shots: Vec<_> = taken.iter().map(|(k, w, h)| format!("[{k},{w},{h}]")).collect();
+        let body = format!("const SHOTS = [{}];\n{READABILITY}\n{CONVERT}", shots.join(","));
+        self.ask(&view, &body, |job, value| {
+            let Some(mut f) = job.ivars().borrow_mut().as_mut().and_then(|s| s.shooting.take()) else { return };
+            let v: serde_json::Value = value.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            // A page that has changed its words meanwhile keeps the first reading.
+            if let Some(a) = v.get("article").map(article::read).filter(|a| article::keeps(&f.article, a)) {
+                f.article = a;
+            }
+            job.take(f.article);
+        });
     }
 
     fn answered(&self, document: u64, value: Option<String>) {
@@ -395,7 +585,7 @@ impl Job {
             let mut state = self.ivars().borrow_mut();
             let Some(s) = state.as_mut() else { return };
             s.evaluating = false;
-            if s.document != document || s.pictures.is_some() {
+            if s.document != document || s.pictures.is_some() || s.shooting.is_some() {
                 return;
             }
             let v: serde_json::Value = value.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -430,22 +620,24 @@ impl Job {
         };
         self.report(Progress::Reading);
         if let Some(a) = take {
-            self.take(a);
+            self.draw(a);
         }
     }
 
     /// The article is settled: the page is let go and the pictures are asked for.
     fn take(&self, mut a: Article) {
-        let (view, local) = {
+        let (view, stage, local) = {
             let mut state = self.ivars().borrow_mut();
             let Some(s) = state.as_mut() else { return };
             a.url = s.link.as_ref().map(|l| l.url.clone()).unwrap_or_default();
-            (s.view.take(), s.local)
+            (s.view.take(), s.stage.take(), s.local)
         };
         drop_view(view);
+        drop_stage(stage);
         let wanted = wanted(&a, local);
         if wanted.is_empty() {
-            self.end(Ok(Fetched { article: a, images: vec![] }));
+            let (article, images) = self.named(a, &[], HashMap::new());
+            self.end(Ok(Fetched { article, images }));
             return;
         }
         let (session, shared) = download(wanted.clone(), local);
@@ -454,7 +646,7 @@ impl Job {
         }
     }
 
-    /// Names the pictures that came, and finishes.
+    /// Finishes once the pictures are in.
     fn gathered(&self) {
         let got = {
             let mut state = self.ivars().borrow_mut();
@@ -467,13 +659,36 @@ impl Job {
             let article = std::mem::take(&mut p.article);
             (article, urls, got)
         };
-        let (mut a, urls, mut got) = got;
+        let (a, urls, got) = got;
+        let (article, images) = self.named(a, &urls, got);
+        self.end(Ok(Fetched { article, images }));
+    }
+
+    /// Names the photographs of figures, then the pictures that came, within the one budget.
+    fn named(&self, mut a: Article, urls: &[String], mut got: HashMap<usize, Vec<u8>>) -> (Article, Vec<(String, Vec<u8>)>) {
+        let mut shots = self.ivars().borrow_mut().as_mut().map(|s| std::mem::take(&mut s.shots)).unwrap_or_default();
+        let mut spent = 0;
         let mut names = HashMap::new();
         let mut images = vec![];
+        for b in &a.blocks {
+            if let Block::Image(p) = b
+                && let Some(k) = p.src.strip_prefix(SHOT).and_then(|k| k.parse::<usize>().ok())
+                && let Some(bytes) = shots.remove(&k)
+                && bytes.len() <= PICTURE_MOST
+                && spent + bytes.len() <= PICTURES_MOST
+            {
+                spent += bytes.len();
+                let name = format!("{}.png", images.len());
+                names.insert(p.src.clone(), name.clone());
+                images.push((name, bytes));
+            }
+        }
         for (i, url) in urls.iter().enumerate() {
             if let Some(bytes) = got.remove(&i)
+                && spent + bytes.len() <= PICTURES_MOST
                 && let Some(kind) = sniff(&bytes)
             {
+                spent += bytes.len();
                 let name = format!("{}.{kind}", images.len());
                 names.insert(url.clone(), name.clone());
                 images.push((name, bytes));
@@ -486,7 +701,41 @@ impl Job {
         }
         // The lead picture, or else the first one there is.
         a.lead = names.get(&a.lead_src).cloned().or_else(|| images.first().map(|i| i.0.clone())).unwrap_or_default();
-        self.end(Ok(Fetched { article: a, images }));
+        (a, images)
+    }
+}
+
+/// A window for the view that is never seen: see-through, far off every screen, behind the
+/// desktop, deaf to the pointer and never made key. It lasts only while figures are photographed.
+fn stage(mtm: MainThreadMarker, view: &WKWebView, size: NSSize) -> Retained<NSWindow> {
+    let frame = NSRect::new(NSPoint::new(-30000.0, -30000.0), size);
+    let window = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), frame, NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, false) };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setAlphaValue(0.0);
+    // Nor is it there for VoiceOver.
+    window.setAccessibilityElement(false);
+    view.setAccessibilityElement(false);
+    window.setLevel(i32::MIN as NSWindowLevel + 10);
+    window.setIgnoresMouseEvents(true);
+    window.setExcludedFromWindowsMenu(true);
+    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    window.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle);
+    unsafe {
+        if msg_send![view, respondsToSelector: sel!(_setWindowOcclusionDetectionEnabled:)] {
+            let _: () = msg_send![view, _setWindowOcclusionDetectionEnabled: false];
+        }
+    }
+    if let Some(content) = window.contentView() {
+        content.addSubview(view);
+    }
+    window.orderBack(None);
+    window
+}
+
+fn drop_stage(window: Option<Retained<NSWindow>>) {
+    if let Some(window) = window {
+        window.orderOut(None);
+        window.close();
     }
 }
 
@@ -500,6 +749,19 @@ fn drop_view(view: Option<Retained<WKWebView>>) {
     }
 }
 
+/// A photograph as PNG, none if it came out blank.
+fn png(tiff: &[u8]) -> Option<Vec<u8>> {
+    let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(tiff))?;
+    let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let first = rep.colorAtX_y(0, 0)?;
+    let blank = (0..60).all(|i| (0..60).all(|j| rep.colorAtX_y(i * (w - 1) / 59, j * (h - 1) / 59).is_none_or(|c| c == first)));
+    let data = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
+    (!blank).then(|| data.to_vec())
+}
+
 /// The addresses of the pictures to fetch: the lead one first, each once. https only, but for this
 /// Mac in a test.
 fn wanted(a: &Article, local: bool) -> Vec<String> {
@@ -509,7 +771,7 @@ fn wanted(a: &Article, local: bool) -> Vec<String> {
         _ => None,
     });
     let mut seen = HashSet::new();
-    lead.chain(inside).filter(|u| !u.is_empty() && allowed(u, local) && seen.insert(u.as_str())).take(PICTURES).cloned().collect()
+    lead.chain(inside).filter(|u| !u.is_empty() && !u.starts_with(SHOT) && allowed(u, local) && seen.insert(u.as_str())).take(PICTURES).cloned().collect()
 }
 
 fn allowed(url: &str, local: bool) -> bool {

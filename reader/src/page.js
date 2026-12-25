@@ -41,6 +41,10 @@ const note = () => {
   return n;
 };
 const report = user => post({t: 'scroll', first: note(), seen: inView(), user});
+// The contents beside the card only where both fit without squeezing it: the card is 43.6em, the
+// list 300px, and a margin each side.
+const toc = document.querySelector('.toc');
+const fit = () => root.classList.toggle('contents', !!toc && innerWidth >= 43.6 * parseFloat(getComputedStyle(document.body).fontSize) + 344);
 const move = (by, smooth) => {
   ours = performance.now() + (smooth ? 900 : 150);
   window.scrollBy({top: by, behavior: smooth ? 'smooth' : 'instant'});
@@ -87,7 +91,22 @@ window.murmur = {
   size(px) {
     note();
     root.style.setProperty('--size', px + 'px');
+    fit();
     hold();
+  },
+  // Which section is being read: the last listed one at or before it.
+  here(i) {
+    if (!toc) return;
+    let on = null;
+    for (const a of toc.querySelectorAll('a')) {
+      a.removeAttribute('aria-current');
+      if (+a.dataset.c <= i) on = a;
+    }
+    if (on) {
+      on.setAttribute('aria-current', 'true');
+      const r = on.getBoundingClientRect();
+      if (r.top < 60 || r.bottom > innerHeight - 100) toc.scrollTop += r.top - innerHeight / 3;
+    }
   },
   // For test runs.
   point(n) {
@@ -110,16 +129,25 @@ addEventListener('scroll', () => {
 }, {passive: true});
 // A hand on the wheel or keys takes over from a scroll of ours.
 for (const kind of ['wheel', 'keydown']) addEventListener(kind, () => { ours = 0; }, {passive: true});
-addEventListener('resize', hold);
+addEventListener('resize', () => { fit(); hold(); });
+// A press in the list, or Return on it, is a press on the glider's row.
+if (toc) toc.addEventListener('click', e => {
+  const a = e.target.closest('a[data-c]');
+  e.preventDefault();
+  e.stopPropagation();
+  if (a) post({t: 'contents', n: +a.dataset.c});
+});
 
 let from = null, before = '';
 addEventListener('mousedown', e => {
+  if (e.target.closest && e.target.closest('.toc')) return;
   from = [e.clientX, e.clientY];
   before = getSelection().toString();
   ours = 0;
 });
 addEventListener('click', e => {
   const at = e.target.closest ? e.target : e.target.parentElement;
+  if (at.closest('.toc')) return;
   if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || at.closest('a')) return;
   if (from && Math.hypot(e.clientX - from[0], e.clientY - from[1]) > 4) return;
   const selected = getSelection().toString();

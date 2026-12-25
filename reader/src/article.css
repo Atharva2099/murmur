@@ -1,57 +1,111 @@
-/* The reading view of an article. --size (the text size) is set by the app: ⌘+ ⌘- ⌘0. */
+/* The reading view of an article, after Safari's Reader: a card on a plain ground, system type,
+   and the contents beside it when there is room. --size (the text size) is set by the app:
+   ⌘+ ⌘- ⌘0. Colours are all here; to restyle, change these first. */
 :root {
   color-scheme: light dark;
   --size: 19px;
-  --paper: #fdfcfa;
+  --ground: #ececee;            /* around the card */
+  --side: #e6e6e9;              /* behind the contents */
+  --paper: #ffffff;             /* the card */
   --ink: #1d1d1f;
+  --head: #000000;
   --soft: #6e6e73;
-  --line: #e4e1da;
-  --block: #f4f2ed;
+  --line: #e2e2e5;
+  --block: #f3f3f5;
   --link: #0a66c2;
+  --edge: rgba(0, 0, 0, 0.12);
   --mark: #ffe86b;              /* bar::style::HIGHLIGHT */
   --mark-ink: #1d1d1f;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --paper: #1c1c1e; --ink: #e8e6e3; --soft: #98989d; --line: #3a3a3c; --block: #27272a; --link: #6cb2ff; --mark: #5c501d; --mark-ink: #fff6c9; }
+  :root {
+    --ground: #323232; --side: #2d2d2d; --paper: #4a494d; --ink: #dfdfdf; --head: #f4f4f4; --soft: #b6b5ba;
+    --line: #66656a; --block: #3b3a3e; --link: #8cc6ff; --edge: rgba(0, 0, 0, 0.35); --mark: #75621a; --mark-ink: #fff8d6;
+  }
 }
-html { background: var(--paper); }
+html { background: var(--ground); }
 body {
   margin: 0;
-  /* Room for the section ticks at the right, and for the playback bar below. */
-  padding: 48px 56px 160px 40px;
+  padding: 0 24px;
   color: var(--ink);
-  font: var(--size)/1.6 ui-serif, "New York", Georgia, serif;
-  font-optical-sizing: auto;
+  font: var(--size)/1.6 -apple-system, ui-sans-serif, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
-article { max-width: 36em; margin: 0 auto; overflow-wrap: break-word; }
-h1, h2, h3, h4, h5, h6, .byline, figcaption, table, .missing { font-family: ui-sans-serif, -apple-system, sans-serif; }
-h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.7em 0 0.6em; letter-spacing: -0.01em; }
+/* The card: full height, a column of 36em with room at its sides. */
+article {
+  box-sizing: border-box;
+  max-width: 43.6em;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 48px 3.8em 170px;    /* the foot clears the playback bar */
+  background: var(--paper);
+  box-shadow: 0 0 14px var(--edge);
+  overflow-wrap: break-word;
+}
+/* A narrow window: the card is the window. The ticks are at the right. */
+@media (max-width: 760px) {
+  body { padding: 0; background: var(--paper); }
+  article { max-width: none; box-shadow: none; padding: 36px 48px 170px 28px; }
+}
+h1, h2, h3, h4, h5, h6 { color: var(--head); line-height: 1.25; font-weight: 700; margin: 1.6em 0 0.7em; letter-spacing: -0.01em; }
 h1.title { font-size: 1.85em; margin: 0 0 0.4em; }
-h2 { font-size: 1.35em; }
-h3 { font-size: 1.15em; }
+h2 { font-size: 1.4em; }
+h3 { font-size: 1.18em; }
 h4, h5, h6 { font-size: 1em; }
-.byline { color: var(--soft); font-size: 0.78em; margin: 0 0 2.2em; padding-bottom: 1.4em; border-bottom: 1px solid var(--line); }
-p { margin: 0 0 1.05em; }
+.byline { color: var(--soft); font-size: 0.8em; margin: 0 0 2em; padding-bottom: 1.3em; border-bottom: 1px solid var(--line); }
+p { margin: 0 0 1em; }
 a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 0.15em; }
-ul, ol { padding-left: 1.4em; margin: 0 0 1.05em; }
+ul, ol { padding-left: 1.4em; margin: 0 0 1em; }
 li { margin: 0.3em 0; }
 blockquote { margin: 1.3em 0; padding: 0 0 0 1em; border-left: 3px solid var(--line); color: var(--soft); }
-code { font: 0.82em/1.5 ui-monospace, Menlo, monospace; background: var(--block); border-radius: 4px; padding: 0.1em 0.3em; }
+code { font: 0.84em/1.5 ui-monospace, Menlo, monospace; background: var(--block); border-radius: 4px; padding: 0.1em 0.3em; }
 pre { overflow-x: auto; background: var(--block); border-radius: 8px; padding: 14px 16px; margin: 1.3em 0; }
 pre code { background: none; padding: 0; }
-figure { margin: 1.8em 0; text-align: center; }
-img { max-width: 100%; height: auto; border-radius: 6px; }
-figcaption { color: var(--soft); font-size: 0.75em; line-height: 1.45; margin-top: 0.7em; }
+figure { margin: 1.6em 0; text-align: center; }
+/* Charts are drawn for a white page. */
+img { max-width: 100%; height: auto; border-radius: 10px; background: #fff; }
+figcaption { color: var(--soft); font-size: 0.76em; line-height: 1.45; margin-top: 0.8em; text-align: left; }
+/* Under a table or a figure of words; and the name over a part of one. */
+td.r, th.r { text-align: right; }
+td.c, th.c { text-align: center; }
+.caption { color: var(--soft); font-size: 0.76em; line-height: 1.45; }
+.label { color: var(--head); font-size: 0.8em; font-weight: 650; margin-bottom: 0.2em; }
 .missing { color: var(--soft); font-size: 0.8em; border: 1px dashed var(--line); border-radius: 6px; padding: 1em; }
 /* Wide things scroll within themselves, never the page. */
 .wide, .equation { overflow-x: auto; margin: 1.5em 0; }
-table { border-collapse: collapse; font-size: 0.78em; line-height: 1.45; min-width: 100%; }
+table { border-collapse: collapse; font-size: 0.76em; line-height: 1.45; min-width: 100%; }
 th, td { border-bottom: 1px solid var(--line); padding: 7px 12px 7px 0; text-align: left; vertical-align: top; }
-th { border-bottom-width: 2px; }
+th { border-bottom-width: 2px; color: var(--head); }
 .equation { text-align: center; }
 math { font-size: 1.05em; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 2.2em 25%; }
 /* The sentence being read. Colour and shadow only, so that nothing moves as it does. */
 .mark { background: var(--mark); color: var(--mark-ink); border-radius: 3px; box-shadow: 0 0 0 2px var(--mark); -webkit-box-decoration-break: clone; }
 .mark a, .mark code { color: inherit; background: transparent; }
+
+/* The contents, beside the card when page.js finds room for both (html.contents). The section
+   ticks lie over its right edge. */
+.toc { display: none; }
+html.contents body { padding-right: 320px; }
+html.contents .toc {
+  display: block;
+  box-sizing: border-box;
+  position: fixed;
+  top: 0; right: 0; bottom: 0;
+  width: 300px;
+  overflow-y: auto;
+  padding: 84px 52px 140px 22px;
+  background: var(--side);
+  color: var(--soft);
+  font-size: 14px;
+  line-height: 1.4;
+  -webkit-user-select: none;
+}
+.toc h2 { font-size: 17px; margin: 0 0 12px; display: flex; align-items: center; gap: 9px; }
+.toc svg { width: 17px; height: 17px; flex: none; }
+.toc ol { list-style: none; margin: 0; padding: 0; counter-reset: entry; }
+.toc li { margin: 0; counter-increment: entry; }
+.toc a { display: flex; gap: 0.35em; padding: 4px 0; color: inherit; text-decoration: none; }
+.toc a::before { content: counter(entry) "."; flex: none; min-width: 1.2em; text-align: right; }
+.toc a:hover { color: var(--ink); }
+.toc a[aria-current] { color: var(--head); font-weight: 600; }

@@ -409,6 +409,17 @@ const SIZES: [f64; 8] = [14.0, 16.0, 17.0, 19.0, 21.0, 23.0, 25.0, 28.0];
 const SIZE: f64 = 19.0;
 const CUT: &str = "This article may be cut short: the site may want you to sign in.";
 
+/// Whether reading aloud goes on in what is being opened: only the article it was noted for.
+fn replays(noted: Option<&str>, opened: Option<&str>) -> bool {
+    noted.is_some() && noted == opened
+}
+
+/// Where each sentence of an article starts, and its words.
+fn places(a: &article::Article) -> Vec<(usize, String)> {
+    let book = Book::new(article::sentences(a).0, 1..2);
+    (0..book.sentences.len()).filter_map(|i| Some((book.pos(i)?.at, book.sentences[i].show.clone()))).collect()
+}
+
 /// Reads and prepares the article in `folder`, none if it is gone or unreadable. Off the main
 /// thread: a long one takes a moment.
 fn prepare(folder: &Path) -> Option<Loaded> {
@@ -431,8 +442,10 @@ struct Ui {
     /// The text size of articles, and the book last read, for a test run to go back to.
     size: Cell<f64>,
     /// The article being fetched, the links waiting with their tickets, and what to say of it.
-    fetch: RefCell<Option<(String, u64, fetch::Fetch)>>,
-    links: RefCell<VecDeque<(article::Link, u64)>>,
+    fetch: RefCell<Option<(String, u64, bool, fetch::Fetch)>>,
+    links: RefCell<VecDeque<(article::Link, u64, bool)>>,
+    /// The article about to be shown again that was being read aloud.
+    replay: RefCell<Option<String>>,
     fetching: RefCell<Option<String>>,
     was_open: RefCell<Option<String>>,
     editor: Retained<NSTextView>,
@@ -897,8 +910,10 @@ define_class!(
         }
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _app: &NSApplication, visible: bool) -> bool {
-            if !visible {
-                ui().inspect(|u| u.front());
+            // Asked of our own window: AppKit's flag would count the unseen one a fetch uses.
+            let _ = visible;
+            if let Some(u) = ui().filter(|u| !u.window.isVisible()) {
+                u.front();
             }
             true
         }
@@ -1063,6 +1078,7 @@ impl Ui {
 
     /// Takes a file into the library and opens it from there.
     fn open(&self, path: &Path) {
+        self.replay.take();
         self.front();
         if is_article(path) {
             // One of the library's own is opened as its entry.
@@ -1158,8 +1174,12 @@ impl Ui {
         let Some(library) = self.library.clone() else { return };
         // Whatever else was on its way to being opened is not wanted now.
         self.ticket.set(self.ticket.get() + 1);
+        if !replays(self.replay.borrow().as_deref(), Some(id)) {
+            self.replay.take();
+        }
         let Some(book) = library.book(id) else { return self.refresh() };
         if book.missing {
+            self.replay.take();
             self.refresh();
             return self.complain(&format!("{}: {}", book.shown_title(), home::style::MISSING));
         }
@@ -1283,21 +1303,58 @@ impl Ui {
         }
         // What was asked for last is what opens, if nothing else is asked for meanwhile.
         self.ticket.set(self.ticket.get() + 1);
-        self.links.borrow_mut().push_back((link, self.ticket.get()));
+        self.links.borrow_mut().push_back((link, self.ticket.get(), false));
         self.next_fetch();
+    }
+
+    /// Fetches a saved article anew; what is saved stands until the new copy is whole.
+    fn fetch_again(&self, id: &str) {
+        let Some(url) = self.library.as_ref().and_then(|l| l.book(id)).map(|b| b.url) else { return };
+        let local = self.shot.is_some() && std::env::var_os("MURMUR_READER_LOCAL").is_some();
+        let Ok(mut link) = article::normalise(&url, local) else { return self.complain("This article's address cannot be opened.") };
+        // Saved under the address as it stands.
+        link.url = url;
+        let on_its_way = self.fetch.borrow().as_ref().is_some_and(|f| f.0 == link.url) || self.links.borrow().iter().any(|l| l.0.url == link.url);
+        if on_its_way {
+            return self.log("link already on its way");
+        }
+        *self.error.borrow_mut() = None;
+        self.links.borrow_mut().push_back((link, self.ticket.get(), true));
+        self.next_fetch();
+    }
+
+    /// The new copy of an article that is open takes its place on screen, where reading was.
+    fn reload(&self, id: &str, place: Option<Saved>) {
+        if self.at_home.get() || self.state.borrow().book.as_deref() != Some(id) {
+            if let (Some(place), Some(library)) = (place, &self.library) {
+                let progress = library.book(id).map_or(0.0, |b| b.progress);
+                let _ = library.set_position(id, &place, progress);
+            }
+            return self.refresh();
+        }
+        let playing = self.intent.get().playing;
+        self.quiet();
+        self.forget();
+        // After `forget`, which would have noted the old copy's place over the carried one.
+        if let (Some(place), Some(library)) = (place, &self.library) {
+            let progress = library.book(id).map_or(0.0, |b| b.progress);
+            let _ = library.set_position(id, &place, progress);
+        }
+        *self.replay.borrow_mut() = playing.then(|| id.to_string());
+        self.open_book(id);
     }
 
     fn next_fetch(&self) {
         if self.fetch.borrow().is_some() {
             return;
         }
-        let (link, ticket) = loop {
+        let (link, ticket, again) = loop {
             let next = self.links.borrow_mut().pop_front();
-            let Some((link, ticket)) = next else { return self.fetch_says(None) };
+            let Some((link, ticket, again)) = next else { return self.fetch_says(None) };
             // It may have been added while it waited.
             let id = library::article_id(&link.url);
-            if !self.library.as_ref().is_some_and(|l| l.book(&id).is_some_and(|b| !b.missing)) {
-                break (link, ticket);
+            if again || !self.library.as_ref().is_some_and(|l| l.book(&id).is_some_and(|b| !b.missing)) {
+                break (link, ticket, again);
             }
             self.log("link already in the library");
             if ticket == self.ticket.get() {
@@ -1327,7 +1384,7 @@ impl Ui {
             });
         };
         let fetch = fetch::start(self.window.mtm(), fetch::Source::Web(link), local, report, done);
-        *self.fetch.borrow_mut() = Some((link_url, ticket, fetch));
+        *self.fetch.borrow_mut() = Some((link_url, ticket, again, fetch));
     }
 
     /// What the open document has to say of itself.
@@ -1372,9 +1429,34 @@ impl Ui {
             return;
         }
         let old = self.fetch.borrow_mut().take();
-        let ticket = old.as_ref().map_or(0, |f| f.1);
+        let (ticket, again) = old.as_ref().map_or((0, false), |f| (f.1, f.2));
         drop(old);
         match (result, &self.library) {
+            (Ok(f), Some(library)) if again => {
+                // Where reading is now, to be found again in the new copy.
+                self.save();
+                let id = library::article_id(&url);
+                // Removed while it was on its way: it stays removed.
+                if let Some(book) = library.book(&id) {
+                    let old = library.load_article(&id);
+                    if old.as_ref().is_some_and(|old| article::gives_less(old, &f.article)) {
+                        self.complain("The page now gives less of this article, so the saved copy was kept.");
+                    } else {
+                        let place = old.zip(book.position).map(|(old, saved)| library::carry(&saved, &places(&old), &places(&f.article)));
+                        match library.replace_article(&url, &f.article, &f.images) {
+                            Ok((id, _)) => {
+                                self.log("article fetched again");
+                                self.fetch_says(None);
+                                self.tried.borrow_mut().remove(&id);
+                                self.reload(&id, place);
+                            }
+                            Err(e) => self.complain(e.text()),
+                        }
+                    }
+                } else {
+                    self.fetch_says(None);
+                }
+            }
             (Ok(f), Some(library)) => match library.add_article(&url, &f.article, &f.images) {
                 Ok((id, _)) => {
                     self.log("article added");
@@ -1398,7 +1480,7 @@ impl Ui {
     fn cancel_fetch(&self) {
         self.links.borrow_mut().clear();
         let fetch = self.fetch.borrow_mut().take();
-        if let Some((_, _, f)) = fetch {
+        if let Some((_, _, _, f)) = fetch {
             f.cancel();
         }
         self.log("fetch cancelled");
@@ -1426,6 +1508,7 @@ impl Ui {
             return;
         }
         let Some(loaded) = loaded else {
+            self.replay.take();
             let e = "This article could not be read: its files may be damaged or gone.";
             self.log(e);
             return if self.at_home.get() { self.complain(e) } else { self.alert(e) };
@@ -1458,6 +1541,10 @@ impl Ui {
             (s.sectioned, s.clickable) = (true, true);
             s.opened = Some(asked);
             s.restoring = saved.filter(|p| !p.snippet.is_empty()).map(reader::Restoring::new);
+            let replay = self.replay.take();
+            if let (true, Some(r)) = (replays(replay.as_deref(), book.as_ref().map(|b| b.id.as_str())), &mut s.restoring) {
+                r.plays = true;
+            }
         }
         *self.was_open.borrow_mut() = book.as_ref().map(|b| b.id.clone());
         if let (Some(library), Some(b)) = (&self.library, &book) {
@@ -1535,6 +1622,7 @@ impl Ui {
                 if let Some(n) = look {
                     self.page_run(&format!("murmur.go({n})"));
                 }
+                self.section_now();
                 self.log("page ready");
                 if self.shot.is_some() && !self.scripted.replace(true) {
                     unsafe { self.target.performSelector_withObject_afterDelay(sel!(script), None, 0.5) };
@@ -1558,6 +1646,13 @@ impl Ui {
                 }
                 self.title();
                 self.follow_section();
+            }
+            web::Event::Contents(i) => {
+                if i < self.state.borrow().sections.len() {
+                    self.log(&format!("contents {i}"));
+                    self.glider.click();
+                    self.jump(i);
+                }
             }
             web::Event::Gone => {
                 let again = {
@@ -1681,6 +1776,7 @@ impl Ui {
     }
 
     fn go_home(&self) {
+        self.replay.take();
         self.quiet();
         // An article's page has a process of its own, which ends with it.
         if self.article().is_some() {
@@ -1816,6 +1912,7 @@ impl Ui {
                     board.setString_forType(&NSString::from_str(&book.url), unsafe { NSPasteboardTypeString });
                 }
             }
+            home::Command::Again(id) => self.fetch_again(&id),
             home::Command::Original(id) => {
                 let url = self.library.as_ref().and_then(|l| l.book(&id)).map(|b| b.url).filter(|u| article::web_address(u));
                 if let Some(url) = url.and_then(|u| NSURL::URLWithString(&NSString::from_str(&u))) {
@@ -1849,6 +1946,17 @@ impl Ui {
             let url = NSURL::fileURLWithPath(&NSString::from_str(p.to_str().ok_or("the path is not text")?));
             NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(|e| e.localizedDescription().to_string())
         };
+        // A copy on its way would bring it back.
+        let url = book.url.clone();
+        self.links.borrow_mut().retain(|l| l.0.url != url);
+        if self.fetch.borrow().as_ref().is_some_and(|f| f.0 == url) {
+            let fetch = self.fetch.borrow_mut().take();
+            if let Some((_, _, _, f)) = fetch {
+                f.cancel();
+            }
+            self.fetch_says(None);
+            self.next_fetch();
+        }
         let done = library.remove(id, trash);
         if done.is_ok() && self.state.borrow().book.as_deref() == Some(id) {
             self.forget();
@@ -2881,6 +2989,9 @@ impl Ui {
         self.sectioned_at.set(Some(Instant::now()));
         let current = self.current_section();
         self.glider.set_current(current);
+        if self.article().is_some() {
+            self.page_run(&format!("murmur.here({})", current.map_or(-1, |i| i as isize)));
+        }
     }
 
     /// Now, or in a moment if it was worked out just now, so that scrolling stays smooth.
@@ -3640,6 +3751,12 @@ impl Ui {
             '@' => self.home.add_link(),
             '=' => self.add_link(arg),
             'X' => self.cancel_fetch(),
+            'M' => {
+                let id = self.state.borrow().book.clone().or_else(|| self.was_open.borrow().clone());
+                if let Some(id) = id {
+                    self.fetch_again(&id);
+                }
+            }
             'P' => {
                 if let Some(w) = self.article() {
                     let out = shot.out.with_extension(format!("{n}.page.tiff"));
@@ -3649,6 +3766,7 @@ impl Ui {
                 }
             }
             'j' => self.user_scrolled(),
+            'Q' => self.page_run(&format!("document.querySelectorAll('.toc a')[{}]?.click()", arg.parse::<usize>().unwrap_or(0))),
             'k' => {
                 let id = self.state.borrow().book.clone().or_else(|| self.was_open.borrow().clone());
                 if let Some(id) = id {
@@ -4086,7 +4204,7 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
     let covers = library.clone().map(cover_thread);
     let jobs = library.clone().zip(covers.clone()).map(|(l, c)| import_thread(l, c));
     Rc::new(Ui {
-        size: Cell::new(Some(defaults.doubleForKey(ns_string!("articleSize"))).filter(|s| SIZES.contains(s)).unwrap_or(SIZE)), was_open: RefCell::default(), fetch: RefCell::default(), links: RefCell::default(), fetching: RefCell::default(),
+        size: Cell::new(Some(defaults.doubleForKey(ns_string!("articleSize"))).filter(|s| SIZES.contains(s)).unwrap_or(SIZE)), was_open: RefCell::default(), fetch: RefCell::default(), links: RefCell::default(), replay: RefCell::default(), fetching: RefCell::default(),
         editor, library, jobs, covers, home, titlebar, corner, full: Cell::new(false), at_home: Cell::new(true), books: RefCell::default(), waiting: Cell::new(0), round: Cell::new(0),
         ticket: Cell::new(0), adding: RefCell::default(), error: RefCell::default(), tried: RefCell::default(), written: RefCell::default(),
         written_at: Cell::new(None), write_due: Cell::new(false), scripted: Cell::new(false),
@@ -4172,4 +4290,13 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
         }
     }
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reading_goes_on_only_in_the_article_it_was_noted_for() {
+        assert!(super::replays(Some("a"), Some("a")));
+        assert!(!super::replays(Some("a"), Some("b")) && !super::replays(None, None) && !super::replays(Some("a"), None));
+    }
 }

@@ -118,6 +118,7 @@ pub mod style {
     pub const LINK_HINT: &str = "Paste a link";
     pub const LINK_ADD: &str = "Add";
     pub const COPY_LINK: &str = "Copy Link";
+    pub const AGAIN: &str = "Fetch Again";
     pub const ORIGINAL: &str = "Open Original in Browser";
     pub const CONTINUE: &str = "Continue reading";
     pub const ALL: &str = "All books";
@@ -244,9 +245,20 @@ pub enum Command {
     CancelFetch,
     CopyLink(String),
     Original(String),
+    /// An article to be fetched anew from its address.
+    Again(String),
     Add,
     Reveal(String),
     Remove(String),
+}
+
+/// What a card's menu offers: an article also its link.
+fn card_menu(article: bool) -> Vec<(&'static str, Sel)> {
+    let mut entries = vec![(style::OPEN, sel!(menuOpen:)), (style::SHOW, sel!(menuShow:)), (style::REMOVE, sel!(menuRemove:))];
+    if article {
+        entries.splice(1..1, [(style::COPY_LINK, sel!(menuCopy:)), (style::ORIGINAL, sel!(menuOriginal:)), (style::AGAIN, sel!(menuAgain:))]);
+    }
+    entries
 }
 
 /// How many cards go across `width` points, and how wide each is.
@@ -498,11 +510,7 @@ impl Card {
         let menu = NSMenu::new(mtm);
         let Some(r) = root() else { return menu };
         let id = ns(&self.ivars().item.id);
-        let mut entries = vec![(style::OPEN, sel!(menuOpen:)), (style::SHOW, sel!(menuShow:)), (style::REMOVE, sel!(menuRemove:))];
-        if !self.ivars().item.url.is_empty() {
-            entries.splice(1..1, [(style::COPY_LINK, sel!(menuCopy:)), (style::ORIGINAL, sel!(menuOriginal:))]);
-        }
-        for (title, action) in entries {
+        for (title, action) in card_menu(!self.ivars().item.url.is_empty()) {
             let item = unsafe { menu.addItemWithTitle_action_keyEquivalent(&ns(title), Some(action), ns_string!("")) };
             unsafe {
                 item.setTarget(Some(&r));
@@ -845,6 +853,12 @@ define_class!(
         fn menu_copy(&self, sender: &NSMenuItem) {
             if let Some(id) = represented(sender) {
                 self.send(Command::CopyLink(id));
+            }
+        }
+        #[unsafe(method(menuAgain:))]
+        fn menu_again(&self, sender: &NSMenuItem) {
+            if let Some(id) = represented(sender) {
+                self.send(Command::Again(id));
             }
         }
         #[unsafe(method(menuOriginal:))]
@@ -1574,6 +1588,13 @@ mod tests {
         assert_eq!((go(1, 126), go(3, 126), go(5, 126), go(7, 126)), (0, 0, 2, 4));
         assert_eq!((go(2, 125), go(5, 125), go(6, 125), go(7, 125), go(4, 125)), (5, 7, 7, 7, 7));
         assert_eq!((go(7, 124), go(1, 123)), (7, 0));
+    }
+
+    #[test]
+    fn an_article_card_can_be_fetched_again() {
+        let titles = |a| card_menu(a).into_iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_eq!(titles(true), [style::OPEN, style::COPY_LINK, style::ORIGINAL, style::AGAIN, style::SHOW, style::REMOVE]);
+        assert_eq!(titles(false), [style::OPEN, style::SHOW, style::REMOVE]);
     }
 
     #[test]
