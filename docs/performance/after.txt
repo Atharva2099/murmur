@@ -1,0 +1,23 @@
+# With page analysis off, run 1
+after open, before play                 203 MB  cpu   0:03.28
+after speaking                          228 MB  cpu   0:04.19
+after paused                            228 MB  cpu   0:04.29
+after voice unloaded                    101 MB  cpu   0:04.31
+after home                              103 MB  cpu   0:04.42
+    phys_footprint_peak: 239 MB
+
+# Run 2 (at the same time as run 3)
+after open, before play                212 MB  cpu   0:03.21
+after speaking                         242 MB  cpu   0:04.65
+after paused                           249 MB  cpu   0:04.79
+after voice unloaded                   114 MB  cpu   0:04.82
+after home                             122 MB  cpu   0:04.93
+  phys_footprint_peak: 249 MB
+
+# Run 3
+after open, before play                209 MB  cpu   0:03.19
+after speaking                         244 MB  cpu   0:04.63
+after paused                           238 MB  cpu   0:04.75
+after voice unloaded                   144 MB  cpu   0:04.78
+after home                             124 MB  cpu   0:04.88
+  phys_footprint_peak: 250 MB

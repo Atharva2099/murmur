@@ -1,0 +1,10 @@
+# sample(1) of the reader opening the textbook, commit 93d1f5a. Shortened: lines between these are left out.
+# The number is how many samples the call was seen in.
+
+3034 Thread   DispatchQueue_446: com.apple.VN.detectorSyncTasksQueue.VNCRImageReaderForDocumentsDetector  (serial)
+3034 __31-[PDFView visiblePagesChanged:]_block_invoke  (in PDFKit) + 64
+3034 +[PDFPageAnalyzerV2 analyzePage:withBox:requestTypes:]  (in PDFKit) + 900
+3034 -[VNRecognizeDocumentsRequest internalPerformRevision:inContext:error:]  (in Vision) + 324
+
+2980 Thread   DispatchQueue_18: com.apple.root.user-initiated-qos.cooperative  (concurrent)
+2967 e5rt_e5_compiler_compile  (in Espresso) + 132

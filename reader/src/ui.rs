@@ -4292,6 +4292,15 @@ impl Ui {
         }
     }
 
+    /// PDFKit otherwise looks for text in the picture of every page shown, with Apple's model for
+    /// reading documents: about 3 s of work for a page whose text is already in the file. Only
+    /// selecting the words of a scanned page is lost. There is no public way to say so.
+    fn no_page_analysis(view: &PDFView) {
+        if view.respondsToSelector(sel!(setDocumentAnalysisEnabled:)) {
+            let _: () = unsafe { msg_send![view, setDocumentAnalysisEnabled: false] };
+        }
+    }
+
     /// Draws every page's tiles afresh.
     fn redraw_pages(&self) {
         // PDFKit keeps the tiles it has drawn. Laying the pages out again is what drops them all
@@ -5708,6 +5717,7 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
         view.setBackgroundColor(&theme::ground());
         // Dropped files are the window's to open.
         view.setAcceptsDraggedFiles(false);
+        Ui::no_page_analysis(&view);
     }
     view.unregisterDraggedTypes();
     view.setHidden(true);

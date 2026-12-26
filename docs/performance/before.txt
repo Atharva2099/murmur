@@ -1,0 +1,7 @@
+# Commit 93d1f5a, one run
+before open, before play                236 MB  cpu   0:07.41
+before speaking                         270 MB  cpu   0:08.29
+before paused                           271 MB  cpu   0:08.39
+before voice unloaded                   139 MB  cpu   0:08.42
+before home                             155 MB  cpu   0:08.58
+    phys_footprint_peak: 278 MB
