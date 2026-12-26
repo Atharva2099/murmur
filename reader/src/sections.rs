@@ -202,7 +202,7 @@ fn on_page(sentences: &[Sentence], these: &[usize], page: Option<&Page>) -> OnPa
             }
             titles.entry(full).or_default().push(i);
         }
-        let first = s.anchors.first().and_then(|a| page?.boxes.get(a.start..a.end.min(a.start.saturating_add(16)))?.iter().find(|b| b.y1 > b.y0));
+        let first = s.anchors.first().and_then(|a| page?.boxes_in(a.start..a.end.min(a.start.saturating_add(16))).find(|b| b.y1 > b.y0));
         if let Some(b) = first.filter(|b| b.y1.is_finite()) {
             tops.push((b.y1, i));
         }
@@ -646,7 +646,7 @@ mod tests {
     fn an_outline_is_placed_by_name_then_by_height_then_by_page() {
         let s = book(&[(1, false, "Words."), (2, false, "An end."), (2, true, "Chapter 2"), (2, true, "Second things"), (3, false, "Higher."), (3, false, "Lower."), (4, false, "Text.")]);
         // Page 3: "Higher." with its top at 700, "Lower." at 500.
-        let mut p = Page { number: 3, width: 600.0, height: 800.0, text: vec![0; 20], boxes: vec![Rect::default(); 20], dropped: 0 };
+        let mut p = Page { number: 3, width: 600.0, height: 800.0, text: vec![0; 20], boxes: vec![Rect::default(); 20], dropped: 0, small: vec![] };
         p.boxes[0] = Rect { x0: 0.0, y0: 690.0, x1: 5.0, y1: 700.0 };
         p.boxes[10] = Rect { x0: 0.0, y0: 490.0, x1: 5.0, y1: 500.0 };
         let e = wanted(vec![entry("1  First\nthings", 0, 1, None), entry("2 Second things", 0, 2, None), entry("Unnamed", 1, 3, Some(520.0)), entry("Fig\u{fb01}", 2, 4, None), entry("Deep", 3, 4, None), entry("Nowhere", 0, 9, None), entry(" ", 0, 1, None)], 4);
@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn equal_titles_on_one_page_are_kept_apart() {
         let s = book(&[(1, true, "Results"), (1, false, "Words."), (1, true, "Results"), (2, true, "End")]);
-        let mut p = Page { number: 1, width: 600.0, height: 800.0, text: vec![0; 30], boxes: vec![Rect::default(); 30], dropped: 0 };
+        let mut p = Page { number: 1, width: 600.0, height: 800.0, text: vec![0; 30], boxes: vec![Rect::default(); 30], dropped: 0, small: vec![] };
         for (i, top) in [(0, 700.0), (10, 500.0), (20, 300.0)] {
             p.boxes[i] = Rect { x0: 0.0, y0: top - 10.0, x1: 5.0, y1: top };
         }

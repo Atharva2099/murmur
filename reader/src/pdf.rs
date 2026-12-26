@@ -3,6 +3,7 @@
 
 use crate::cover;
 use crate::layout::{Page, Rect};
+use crate::reader;
 use crate::sections::{self, Entry};
 use objc2::{AnyThread, rc::Retained, rc::autoreleasepool};
 use objc2_core_foundation::CGAffineTransform;
@@ -10,6 +11,8 @@ use objc2_foundation::{NSRange, NSString, NSURL};
 use objc2_pdf_kit::{PDFActionGoTo, PDFDisplayBox, PDFDocument, PDFOutline, PDFPage};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The most lines of an outline looked at, the deepest followed, and the longest spent on it: a
@@ -221,7 +224,7 @@ impl Document {
     }
 
     fn begin_at_most(&self, index: usize, most: usize) -> Capture {
-        let mut out = Page { number: index + 1, width: 0.0, height: 0.0, text: vec![], boxes: vec![], dropped: 0 };
+        let mut out = Page { number: index + 1, width: 0.0, height: 0.0, text: vec![], boxes: vec![], dropped: 0, small: vec![] };
         let page = autoreleasepool(|_| unsafe {
             let page = self.page(index)?;
             let t = transform(&page);
@@ -266,9 +269,190 @@ impl Capture {
     }
 }
 
+/// The pages handed over together at most, and the longest one waits for company.
+const BATCH: usize = 32;
+const HELD: Duration = Duration::from_millis(100);
+/// How often a page part way through looks whether it is still wanted.
+const LOOK: Duration = Duration::from_millis(5);
+
+#[derive(Default)]
+struct Shared {
+    /// The index of the page wanted first.
+    focus: AtomicUsize,
+    stop: AtomicBool,
+}
+
+/// An open file's pages being copied on a thread of its own, from a second copy of the document
+/// which never leaves that thread. Dropping this stops it; it is never waited for.
+pub struct Copying(Arc<Shared>);
+
+impl Copying {
+    /// Hands `give` every page with its index, a few at a time, those around the focus at once.
+    /// `give(None)` if the file cannot be opened there with `count` pages: they are then to be
+    /// copied some other way. None if there is no thread to be had.
+    pub fn start(path: &Path, count: usize, focus: usize, mut give: impl FnMut(Option<Vec<(usize, Page)>>) + Send + 'static) -> Option<Copying> {
+        let shared = Arc::new(Shared { focus: focus.into(), ..Shared::default() });
+        let (theirs, path) = (shared.clone(), path.to_path_buf());
+        let thread = std::thread::Builder::new().name("copying".into()).spawn(move || {
+            user_initiated();
+            let last = autoreleasepool(|_| copy(&path, count, &theirs, &mut give));
+            if !last.is_empty() {
+                give(Some(last));
+            }
+        });
+        thread.is_ok().then_some(Copying(shared))
+    }
+
+    pub fn look_at(&self, focus: usize) {
+        self.0.focus.store(focus, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Without this a new thread may be left to the slow cores.
+fn user_initiated() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    // QOS_CLASS_USER_INITIATED. A refusal only means a slower copy.
+    unsafe { pthread_set_qos_class_self_np(0x19, 0) };
+}
+
+/// Gives back the last pages rather than hand them over: that starts the layout of the whole book,
+/// and by then this second document and all it holds should be gone.
+fn copy(path: &Path, count: usize, shared: &Shared, give: &mut impl FnMut(Option<Vec<(usize, Page)>>)) -> Vec<(usize, Page)> {
+    let stopped = || shared.stop.load(Ordering::Relaxed);
+    let wanted = || shared.focus.load(Ordering::Relaxed).min(count.saturating_sub(1));
+    let Some(doc) = Document::load(path).ok().filter(|d| !d.locked() && d.pages() == count) else {
+        give(None);
+        return vec![];
+    };
+    let mut have = vec![false; count];
+    let (mut batch, mut given, mut focus) = (vec![], Instant::now(), wanted());
+    while let Some(i) = reader::next_capture(&have, focus) {
+        let page = autoreleasepool(|_| {
+            let mut c = doc.begin(i);
+            while !c.advance(Some(Instant::now() + LOOK)) {
+                if stopped() {
+                    return None;
+                }
+                // A slow page does not keep those already here, one of which may now be wanted.
+                if !batch.is_empty() && (wanted() != focus || given.elapsed() >= HELD) {
+                    give(Some(std::mem::take(&mut batch)));
+                    given = Instant::now();
+                }
+            }
+            Some(c.out)
+        });
+        let Some(page) = page.filter(|_| !stopped()) else { return vec![] };
+        have[i] = true;
+        batch.push((i, page));
+        let now = wanted();
+        let turned = std::mem::replace(&mut focus, now) != now;
+        // A first layout waits for the pages around the focus.
+        let due = turned || reader::window(focus, count).contains(&i) || batch.len() >= BATCH || given.elapsed() >= HELD;
+        if due && have.contains(&false) {
+            give(Some(std::mem::take(&mut batch)));
+            given = Instant::now();
+        }
+    }
+    batch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    /// A PDF of `texts.len()` pages, one of them turned and cropped.
+    fn made(name: &str, texts: &[&str]) -> PathBuf {
+        let n = texts.len();
+        let kids: String = (0..n).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+        let mut pdf = format!("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[{kids}]/Count {n}>>endobj\n3 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n");
+        for (i, text) in texts.iter().enumerate() {
+            let turn = if i == 1 { "/Rotate 90/CropBox[20 30 500 760]" } else { "" };
+            let text = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+            pdf += &format!(
+                "{} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]{turn}/Contents {} 0 R/Resources<</Font<</F1 3 0 R>>>>>>endobj\n{} 0 obj<</Length {}>>stream\n{text}\nendstream endobj\n",
+                4 + 2 * i, 5 + 2 * i, 5 + 2 * i, text.len()
+            );
+        }
+        pdf += "trailer<</Root 1 0 R>>\n%%EOF\n";
+        let path = std::env::temp_dir().join(format!("murmur-reader-{name}-{}.pdf", std::process::id()));
+        std::fs::write(&path, pdf).unwrap();
+        path
+    }
+
+    fn bits(p: &Page) -> (usize, [u64; 2], Vec<u16>, Vec<[u64; 4]>, usize) {
+        let boxes = p.boxes.iter().map(|b| [b.x0, b.y0, b.x1, b.y1].map(f64::to_bits)).collect();
+        (p.number, [p.width, p.height].map(f64::to_bits), p.text.clone(), boxes, p.dropped)
+    }
+
+    /// Every page from a thread of its own is the page copied here in slices, to the bit.
+    fn same_apart(path: &Path, focus: usize) {
+        let doc = Document::open(path).unwrap();
+        let count = doc.pages();
+        let (tell, told) = mpsc::channel();
+        let copying = Copying::start(path, count, focus, move |pages| tell.send(pages).unwrap());
+        let mut apart: Vec<Option<Page>> = (0..count).map(|_| None).collect();
+        // The channel closes when the thread is done.
+        for (n, (i, p)) in told.iter().flat_map(Option::unwrap).enumerate() {
+            assert!(n > 0 || i == focus.min(count - 1), "page {i} came before the one looked at");
+            assert!(apart[i].replace(p).is_none(), "page {i} came twice");
+        }
+        drop(copying);
+        for (i, p) in apart.iter().enumerate() {
+            let mut c = doc.begin(i);
+            // Short slices, as the window takes them; one already over would copy nothing.
+            while !c.advance(Some(Instant::now() + Duration::from_millis(1))) {}
+            assert_eq!(p.as_ref().map(bits), Some(bits(&c.out)), "page index {i}");
+        }
+    }
+
+    #[test]
+    fn a_page_from_the_copying_thread_is_the_same_page() {
+        let long = "Words to be copied one at a time. ".repeat(4);
+        let texts: Vec<&str> = (0..40).map(|i| if i == 2 { "" } else { &long }).collect();
+        let path = made("apart", &texts);
+        same_apart(&path, 30);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `MURMUR_READER_SAMPLE=book.pdf cargo test --release -- --ignored`
+    #[test]
+    #[ignore]
+    fn a_sample_copies_the_same_on_the_copying_thread() {
+        same_apart(Path::new(&std::env::var("MURMUR_READER_SAMPLE").expect("set MURMUR_READER_SAMPLE to a PDF")), 0);
+    }
+
+    #[test]
+    fn a_slow_page_does_not_keep_the_one_before_it() {
+        // Lines close together: what runs off the page is not read.
+        let slow = vec!["Words. ".repeat(12); 700].join(") Tj 0 -0.9 Td (");
+        let texts: Vec<&str> = (0..40).map(|i| if i == 30 { slow.as_str() } else { "Words." }).collect();
+        let path = made("slow", &texts);
+        let (tell, told) = mpsc::channel();
+        let _copying = Copying::start(&path, 40, 0, move |pages| tell.send(pages).unwrap());
+        let sent: Vec<Vec<usize>> = told.iter().map(|p| p.unwrap().iter().map(|p| p.0).collect()).collect();
+        std::fs::remove_file(&path).unwrap();
+        let of = |page| sent.iter().position(|s| s.contains(&page)).unwrap();
+        assert!(of(29) < of(30), "{sent:?}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_as_on_screen_is_not_copied_apart() {
+        let path = made("other", &["One page."]);
+        let (tell, told) = mpsc::channel();
+        let _copying = Copying::start(&path, 2, 0, move |pages| tell.send(pages.is_none()).unwrap());
+        assert_eq!(told.iter().collect::<Vec<_>>(), [true]);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_page_past_the_cap_says_how_much_it_lost() {

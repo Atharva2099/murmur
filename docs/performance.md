@@ -2,17 +2,24 @@
 
 What was made faster or smaller, how it was measured, and where each claim comes from. Only finished work is listed as a gain. Numbers in brackets like [1] point to the sources at the end.
 
-**State:** 25 December 2026. The changes below are made but not yet released. More are being built (see [Not finished](#not-finished)).
+**State:** 26 December 2026. There were two rounds. Round 1 (sections 1 and 2) is in commits up to [`b7388e3`][r1]. Round 2 (sections 3 to 7) was measured against that commit.
 
 ## Summary
 
 | | Before | After | Change |
 |---|---|---|---|
-| Processor time to open a 352-page book | 7.4 s | 3.2–3.3 s | **2.3 times less** |
+| Processor time to open a 352-page book | 7.4 s | 3.2–3.3 s | **2.3 times less** [1] [2] |
+| Longest time copying text held up the window | 29 ms | 0 ms | **gone** [10] |
+| First page ready to click | 266–268 ms | 150–168 ms | **about 40% sooner** [10] |
+| Whole book ready | 4.2–4.3 s | 2.5 s | **about 40% sooner** [10] |
+| Some sentences with numbers, until heard | 1.1–1.6 s | 0.07–0.10 s | **about 15 times sooner** [10] |
+| First press of Play, until heard | 553–626 ms | 334–346 ms | **about 40% sooner** [10] |
+| Memory on the home page after reading | 124–141 MB | 83–85 MB | **about 35% less** [10] |
+| Highest memory | 237–262 MB | 230–240 MB | slightly less |
+| Program file | 6,247,936 bytes | 4,411,328 bytes | **29% smaller** |
 | Icon file | 2,150,899 bytes | 1,455,757 bytes | **32% smaller**, same pixels |
-| Highest memory in the test run | 278 MB | 239–250 MB | about 10% less, not yet certain |
 
-"Before" is commit [`93d1f5a`][base], measured once. "After" was measured three times. [1] [2]
+The first and last rows are round 1, and their "before" is commit [`93d1f5a`][base]. The rest are round 2. "Highest memory" is a weak result: the ranges touch.
 
 ## 1. No text recognition on pages that already have text
 
@@ -63,6 +70,70 @@ What was made faster or smaller, how it was measured, and where each claim comes
 
 **What it does not do.** The icon is a file on disk. It does not make the app faster or lower its memory.
 
+## 3. Copying a book's text away from the window
+
+**What was wrong.** The text of every page was copied in slices on the thread that draws the window. One call into PDFKit cannot be cut short, so a slice could take 29 ms. That is longer than a frame, and scrolling could stutter while a book opened.
+
+**The change.** `Copying` in `reader/src/pdf.rs` copies on a thread of its own, from its own copy of the document. The page being looked at still comes first. If that thread cannot open the file, the old way is used.
+
+**Evidence.** Three openings each, one at a time. [10]
+
+| | Before | After |
+|---|---|---|
+| First page ready to click | 266, 266, 268 ms | 151, 150, 168 ms |
+| All pages copied | 3653, 3660, 3648 ms | 1848, 1870, 1896 ms |
+| Whole book laid out | 4250, 4270, 4247 ms | 2457, 2473, 2491 ms |
+| Longest slice | 29.0, 29.0, 28.9 ms | 0.0 ms |
+
+**Is it safe?** PDFKit's documentation makes no promise about threads that we found. So no PDFKit object is shared between them, a test compares pages from both ways to the last bit, and books were opened about 550 times during scrolling, zooming, switching and quitting. None crashed in PDFKit.
+
+**What it does not do.** Total processor time for opening is about the same. The work moved, it did not shrink.
+
+## 4. Speech that starts sooner
+
+**Sentences with numbers.** Pauses beside a number are shortened, so these sentences used to be made whole before any of it was played. Now what comes before the first number is played at once. Three sentences of the book, three times each: 1138–1615 ms before, 68–101 ms after. [10]
+
+*This helps about a third of them.* In the book 1,854 of 6,749 sentences were held back, and 684 (37%) now start early. The others have a number too near the start, such as "2.9 Summary", and wait as before.
+
+**The first press of Play.** The voice is loaded when the pointer reaches the button. In the runs above the pointer came 0.6 s before the press: 553–626 ms before, 334–346 ms after. Pressing Space without touching the button gains nothing.
+
+## 5. Less memory
+
+- **The book is let go** after two minutes on the home page, and comes back where it was. Books opened with a password, with a form filled in, or not in the library stay open.
+- **Letter positions** are kept in half the space once a book is laid out.
+
+Both builds side by side, three rounds [10]:
+
+| Stage | Before | After |
+|---|---|---|
+| Book open | 232, 221, 236 MB | 206, 195, 187 MB |
+| Speaking | 256, 244, 233 MB | 239, 223, 212 MB |
+| Voice unloaded | 122, 113, 146 MB | 111, 103, 99 MB |
+| Home page, book let go | 141, 124, 129 MB | 85, 83, 85 MB |
+| Highest | 262, 252, 237 MB | 240, 231, 230 MB |
+
+The home page figure is sure. The others lean the same way in every round, but runs of one build differ by up to 33 MB. Reopening a book that was let go costs a normal opening.
+
+## 6. A smaller program
+
+**What was wrong.** The voice needs text split into the pieces its model knows. A general library did that, and brought dozens of packages with it.
+
+**The change.** `reader/src/pieces.rs` does the one kind of splitting this voice uses. The lockfile went from 154 packages to 105.
+
+**Evidence.** Against the library: no difference in 493,331 texts split and 701,932 put back together. 40 sentences in 2 voices gave the same sound to the byte. That test is not in the repository, since it needs the library.
+
+**On purpose, one difference.** If a document spells out one of the voice's control codes, the library passed it on as a command. Here it is read as plain text.
+
+**What it costs.** A future voice whose splitter file has another shape is refused as damaged until this file is taught it.
+
+## 7. Tried and left out
+
+| Idea | Why not |
+|---|---|
+| Smaller working memory for the voice | 4 of 41 sentences came out different, and it used more memory |
+| Limit on memory for covers | 53 MB against 44 MB without it |
+| Building our own code for size | The program grew by 482 KB |
+
 ## Method
 
 - **Machine:** Apple M1 (4 fast and 4 efficient cores), 8 GB of memory, macOS 27.2.1 (26B131).
@@ -70,7 +141,8 @@ What was made faster or smaller, how it was measured, and where each claim comes
 - **Memory** is the physical footprint given by `footprint`: memory the app has written to, including what macOS has compressed. Unchanged file data does not count. [8]
 - **Processor time** is the total given by `ps`, over all cores. It is not waiting time.
 - **Runs** follow a fixed script: open, speak, pause, unload the voice, go home. [9] The voice is unloaded after 4 seconds instead of 120 to keep runs short.
-- **Noise:** the Mac was doing other work during the runs, and runs 2 and 3 of "after" ran together.
+- **Same screen:** a window on a screen with twice the pixels needs more memory. In round 2 the old version was built with one change, to open its test window on the same screen as the new one.
+- **Noise:** in round 1 the Mac was doing other work during the runs, and runs 2 and 3 of "after" ran together.
 
 ## Claims that did not hold
 
@@ -80,20 +152,14 @@ These came up during the work and were dropped when checked.
 |---|---|
 | Unloading the voice frees only 12 MB | The reading was taken before the unload. It frees about 130 MB. |
 | Going home costs about 3 s of processor time | Not reproduced. It costs 0.1–0.2 s in the runs above. |
-| The whole app can be 10 times better | Not found. The page view alone did about 25 times less work on page 1. Opening a book as a whole improved 2.3 times. |
+| The whole app can be 10 times better | Not found. The page view alone did about 25 times less work on page 1. Opening a book as a whole improved 2.3 times. Some sentences with numbers start about 15 times sooner. |
+| The copying thread causes peaks above 300 MB | Two such readings were seen once. Later ones came from the picture the test takes at its end. Read before it, the peak was 227–235 MB in 32 runs. |
 
 ## Not finished
 
-None of these is a gain yet:
-
-- letting go of the book after two minutes on the home page;
-- keeping letter positions in half the space;
-- loading the voice when the pointer reaches Play;
-- starting sentences with numbers at once;
-- a smaller working memory for the voice;
-- a limit on memory for covers;
-- reading the book's text away from the thread that draws the window;
-- a small tokenizer of our own instead of the general library.
+- Sentences with a number near the start, and most numbered headings, still wait.
+- Password-protected books are still copied on the window's thread.
+- Not yet tried by hand: scrolling with a real trackpad while a book opens, and the pointer entering and leaving Play. The tests run out of sight, without a real pointer.
 
 ## Sources
 
@@ -106,6 +172,8 @@ None of these is a gain yet:
 7. [`performance/icon.swift`](performance/icon.swift): the comparison. Run it with the old and the new icon.
 8. Apple, [iOS Memory Deep Dive](https://developer.apple.com/videos/play/wwdc2018/416/), WWDC18 session 416.
 9. [`performance/stages.sh`](performance/stages.sh): the script.
+10. [`performance/round2.txt`](performance/round2.txt): all runs of round 2.
 
+[r1]: https://github.com/Atharva2099/murmur/commit/b7388e3
 [base]: https://github.com/Atharva2099/murmur/commit/93d1f5a
 [view]: https://github.com/Atharva2099/murmur/blob/93d1f5a/reader/src/ui.rs#L5710

@@ -3,7 +3,7 @@
 //! the sound output are behind traits, so all of it is tested with stand-ins: no model, no sound.
 
 use crate::reader::Pos;
-use crate::voice::{close_gaps, seams};
+use crate::voice::{close_gaps, early};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ pub type Chunks = Box<dyn Iterator<Item = Result<Vec<f32>, String>>>;
 
 pub trait Speech {
     fn rate(&self) -> u32;
+    /// Does ahead of time what the first sentence would have to.
+    fn ready(&mut self, voice: &str) -> Result<(), String>;
     fn begin(&mut self, voice: &str, say: &str, seed: u64) -> Result<Chunks, String>;
 }
 
@@ -75,6 +77,8 @@ pub enum Cmd {
     Close { generation: u64 },
     Speed(f32),
     Voice(String),
+    /// Something may be about to be read. Says nothing, whatever comes of it.
+    Warm,
 }
 
 /// How things stand. Sent whenever it changes.
@@ -141,7 +145,11 @@ pub struct Engine<W: World, F: FnMut(Event)> {
     voice: Option<W::Voice>,
     out: Option<W::Out>,
     stream: Option<Chunks>,
+    /// The sound of the sentence being made, how much of it has been sent to be heard, and how much
+    /// may be before all of it is made.
     batch: Vec<f32>,
+    sent: usize,
+    early: usize,
     queued: VecDeque<Queued>,
     ids: usize,
     lines: Vec<Line>,
@@ -173,7 +181,7 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
         let rested = world.now();
         Engine {
             world, emit, speed, voice_name, unload_after,
-            voice: None, out: None, stream: None, batch: vec![], queued: VecDeque::new(), ids: 0,
+            voice: None, out: None, stream: None, batch: vec![], sent: 0, early: 0, queued: VecDeque::new(), ids: 0,
             lines: vec![], beyond: 0, complete: false, spare: None, sought: None, generation: 0, seq: 0,
             cur: None, next: 0, playing: false, started: false, draining: false, done: false,
             heard: Duration::ZERO, since: None, rested, last: Status::default(),
@@ -256,6 +264,7 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
     fn hush(&mut self) {
         self.stream = None;
         self.batch.clear();
+        self.sent = 0;
         self.queued.clear();
         self.out = None;
         self.started = false;
@@ -398,7 +407,11 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
             }
             Cmd::Close { generation } => {
                 if generation > self.generation {
+                    // Closing what was not being read is no use of the voice: it is let go as
+                    // long after the last one as before.
+                    let rested = (!self.playing).then_some(self.rested);
                     self.stop();
+                    self.rested = rested.unwrap_or(self.rested);
                     (self.generation, self.lines, self.complete, self.spare) = (generation, vec![], false, None);
                 }
             }
@@ -406,6 +419,17 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
                 self.speed = s;
                 if let Some(o) = &self.out {
                     o.speed(s);
+                }
+            }
+            Cmd::Warm => {
+                // Only when nothing is loaded. It is let go again if nothing comes of it.
+                if !self.playing && self.voice.is_none() {
+                    // What fails here fails again at the press, which says so.
+                    if let Ok(mut voice) = self.world.voice() {
+                        let _ = voice.ready(&self.voice_name);
+                        self.voice = Some(voice);
+                        self.rested = self.world.now();
+                    }
                 }
             }
             Cmd::Voice(v) => {
@@ -550,6 +574,7 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
         if self.stream.is_none() {
             let line = &self.lines[i];
             self.stream = Some(voice.begin(&self.voice_name, &line.say, i as u64)?);
+            self.early = (early(&line.say, self.speed) * rate as f32) as usize;
             self.ids += 1;
             self.queued.push_back(Queued { id: self.ids, pos: line.pos, say: line.say.clone(), rest: line.rest });
         }
@@ -557,24 +582,26 @@ impl<W: World, F: FnMut(Event)> Engine<W, F> {
         let Some(line) = self.queued.back() else { return Ok(()) };
         let chunk = self.stream.as_mut().unwrap().next();
         let done = chunk.is_none();
-        // Numbers need the finished sentence to fix; anything else plays as it is made.
-        let whole = !seams(&line.say).1.is_empty();
         match chunk {
             Some(c) => self.batch.extend(c?),
             None => {
-                if whole {
-                    close_gaps(&mut self.batch, rate, &line.say);
-                }
+                // Numbers need the finished sentence to fix; for anything else this does nothing.
+                close_gaps(&mut self.batch, rate, &line.say, self.sent);
                 self.batch.extend(std::iter::repeat_n(0.0, (line.rest * rate as f32) as usize));
                 self.stream = None;
                 self.next += 1;
             }
         }
-        if done || (!whole && self.batch.len() as f32 > 0.2 * rate as f32) {
+        let upto = if done { self.batch.len() } else { self.batch.len().min(self.early) };
+        if done || (upto - self.sent) as f32 > 0.2 * rate as f32 {
             let id = line.id;
             let o = self.out.as_ref().unwrap();
-            o.push(id, &self.batch);
-            self.batch.clear();
+            o.push(id, &self.batch[self.sent..upto]);
+            self.sent = upto;
+            if done {
+                self.batch.clear();
+                self.sent = 0;
+            }
             if !self.started {
                 if !o.start() {
                     return Err("No audio output available".into());
@@ -616,6 +643,11 @@ mod tests {
         running: bool,
         speed: f32,
         fail_load: bool,
+        readied: Vec<String>,
+        /// The sound of each sentence asked for from now on, if not the usual two quarters.
+        sound: Vec<f32>,
+        /// Every sample sent to be heard.
+        samples: Vec<f32>,
     }
     type S = Rc<RefCell<Shared>>;
     struct FakeVoice(S);
@@ -626,15 +658,25 @@ mod tests {
         fn rate(&self) -> u32 {
             100
         }
+        fn ready(&mut self, voice: &str) -> Result<(), String> {
+            self.0.borrow_mut().readied.push(voice.into());
+            Ok(())
+        }
         fn begin(&mut self, voice: &str, say: &str, _: u64) -> Result<Chunks, String> {
             self.0.borrow_mut().said.push((voice.into(), say.into()));
-            Ok(Box::new((0..2).map(|_| Ok(vec![0.0; 25]))))
+            let sound = self.0.borrow().sound.clone();
+            if sound.is_empty() {
+                return Ok(Box::new((0..2).map(|_| Ok(vec![0.0; 25]))));
+            }
+            let chunks: Vec<Vec<f32>> = sound.chunks(25).map(<[f32]>::to_vec).collect();
+            Ok(Box::new(chunks.into_iter().map(Ok)))
         }
     }
     impl Sound for FakeOut {
         fn push(&self, id: usize, pcm: &[f32]) {
             let mut s = self.0.borrow_mut();
             s.queue.push_back((id, pcm.len()));
+            s.samples.extend_from_slice(pcm);
             s.pushed.push(id);
         }
         fn left(&self) -> f32 {
@@ -1131,6 +1173,140 @@ mod tests {
         t.toggle();
         t.fill();
         assert_eq!((t.s.borrow().loads, t.said()[made].as_str(), t.at()), (2, "c", Some(pos(2))));
+    }
+
+    #[test]
+    fn closing_a_paused_document_does_not_keep_the_voice_longer() {
+        let mut t = T::new(lines(0..5), true);
+        t.seek(1, true);
+        t.fill();
+        t.toggle();
+        t.s.borrow_mut().clock += UNLOAD - Duration::from_secs(1);
+        t.e.handle(Cmd::Close { generation: 2 });
+        t.s.borrow_mut().clock += Duration::from_secs(1);
+        t.e.step();
+        assert!(t.e.voice.is_none() && t.s.borrow().freed == 1);
+    }
+
+    #[test]
+    fn a_voice_warmed_ahead_is_silent_used_by_the_press_and_let_go_without_one() {
+        let mut t = T::new(lines(0..5), true);
+        let told = t.events.borrow().len();
+        t.e.handle(Cmd::Warm);
+        t.e.handle(Cmd::Warm);
+        assert_eq!((t.s.borrow().loads, t.s.borrow().readied.clone()), (1, vec!["Everly".to_string()]));
+        assert!(t.events.borrow().len() == told && t.s.borrow().outputs == 0, "nothing to see or hear");
+        t.s.borrow_mut().clock += UNLOAD;
+        t.e.step();
+        assert!(t.e.voice.is_none() && t.s.borrow().freed == 1);
+        // Warmed again, then pressed: no second load.
+        t.e.handle(Cmd::Warm);
+        t.seek(1, true);
+        t.fill();
+        assert_eq!((t.s.borrow().loads, t.status().playing, t.at()), (2, true, Some(pos(1))));
+    }
+
+    #[test]
+    fn a_voice_that_cannot_be_warmed_says_nothing() {
+        let mut t = T::new(lines(0..3), true);
+        let told = t.events.borrow().len();
+        t.s.borrow_mut().fail_load = true;
+        t.e.handle(Cmd::Warm);
+        assert!(t.events.borrow().len() == told && t.e.voice.is_none());
+        t.seek(0, true);
+        t.fill();
+        assert!(t.status().playing && t.s.borrow().started);
+    }
+
+    /// A sentence of 200 characters with a number `at` that far into it.
+    fn numbered(at: usize) -> String {
+        let mut say = "a".repeat(at) + " 6 ";
+        say += &"b".repeat(200 - say.len());
+        say
+    }
+
+    /// `length` samples of a tone, no two alike, with a pause of 40 at `gap` of the way.
+    fn tone(length: usize, gap: f32) -> Vec<f32> {
+        let at = (length as f32 * gap) as usize;
+        (0..length).map(|i| if (at - 20..at + 20).contains(&i) { 0.0 } else { 0.3 + i as f32 * 1e-5 }).collect()
+    }
+
+    /// Makes one sentence to its end, and gives the samples sent before that and in all.
+    fn made(say: &str, sound: Vec<f32>) -> (usize, Vec<f32>) {
+        let mut t = T::new(vec![Line { pos: pos(0), say: say.into(), rest: 0.1 }], true);
+        t.s.borrow_mut().sound = sound;
+        t.seek(0, true);
+        let mut ahead = 0;
+        loop {
+            t.e.step();
+            if t.e.stream.is_none() {
+                break;
+            }
+            ahead = t.s.borrow().samples.len();
+        }
+        let all = t.s.borrow().samples.clone();
+        (ahead, all)
+    }
+
+    /// The same when the whole sentence is waited for.
+    fn waited(say: &str, mut sound: Vec<f32>) -> Vec<f32> {
+        close_gaps(&mut sound, 100, say, 0);
+        sound.extend([0.0; 10]);
+        sound
+    }
+
+    #[test]
+    fn a_sentence_with_a_number_starts_before_it_is_all_made_and_sounds_the_same() {
+        let (say, sound) = (numbered(120), tone(1300, 0.6));
+        let (ahead, all) = made(&say, sound.clone());
+        assert!(ahead > 300 && ahead <= (early(&say, 1.0) * 100.0) as usize, "{ahead}");
+        assert_eq!(all, waited(&say, sound.clone()));
+        assert!(all.len() < sound.len(), "the pause at the number was closed");
+        // A number at the start: nothing is sent until all is there.
+        let say = numbered(10);
+        let (ahead, all) = made(&say, tone(1300, 0.05));
+        assert_eq!((ahead, all), (0, waited(&say, tone(1300, 0.05))));
+    }
+
+    #[test]
+    fn a_sentence_much_shorter_than_guessed_is_left_uncut() {
+        // The pause at the number has been sent by the time the end shows where it was.
+        let (say, sound) = (numbered(120), tone(450, 0.6));
+        let (ahead, all) = made(&say, sound.clone());
+        assert!(ahead > 300);
+        assert!(all[..450] == sound[..] && all.len() == 460 && waited(&say, sound).len() < 460);
+        // Over long before the guess: each sample once.
+        let (say, sound) = (numbered(120), tone(150, 0.6));
+        let all = made(&say, sound.clone()).1;
+        assert!(all[..150] == sound[..] && all.len() == 160);
+    }
+
+    #[test]
+    fn a_step_or_stop_part_way_through_a_number_sentence_starts_clean_and_speed_loses_nothing() {
+        let say = numbered(120);
+        let line = |n| Line { pos: pos(n), say: say.clone(), rest: 0.1 };
+        let mut t = T::new(vec![line(0), line(1)], true);
+        t.s.borrow_mut().sound = tone(1300, 0.6);
+        let part = |t: &mut T| {
+            for _ in 0..8 {
+                t.e.step();
+            }
+            assert!(t.e.stream.is_some() && t.e.sent > 0);
+        };
+        t.seek(0, true);
+        part(&mut t);
+        t.step(true);
+        assert_eq!((t.e.sent, t.e.batch.len()), (0, 0));
+        part(&mut t);
+        t.seq += 1;
+        t.e.handle(Cmd::Stop { seq: t.seq });
+        assert_eq!((t.e.sent, t.e.batch.len(), t.s.borrow().queue.len()), (0, 0, 0));
+        t.seek(1, true);
+        part(&mut t);
+        let from = t.s.borrow().samples.len() - t.e.sent;
+        t.e.handle(Cmd::Speed(2.5));
+        t.fill();
+        assert_eq!(t.s.borrow().samples[from..], waited(&say, tone(1300, 0.6))[..]);
     }
 
     #[test]

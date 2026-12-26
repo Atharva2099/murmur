@@ -46,6 +46,8 @@ const NAME: &str = "Murmur Reader";
 /// Main-thread time one slice of page copying takes, and the gap left after it for everything else.
 const SLICE: Duration = Duration::from_millis(8);
 const GAP: f64 = 0.004;
+/// The time between tellings of the copying thread where the reader is.
+const LOOK: f64 = 0.01;
 /// The longest a click waits, to see whether it is half of a double click.
 const HOLD: f64 = 0.25;
 /// A pointer that moved further than this was dragging, not clicking.
@@ -78,6 +80,9 @@ fn on_main(f: impl FnOnce() + Send + 'static) {
 impl play::Speech for Voice {
     fn rate(&self) -> u32 {
         Voice::rate(self)
+    }
+    fn ready(&mut self, voice: &str) -> Result<(), String> {
+        Voice::ready(self, voice).map(|_| ())
     }
     fn begin(&mut self, voice: &str, say: &str, seed: u64) -> Result<play::Chunks, String> {
         let stream = self.stream(voice, say, seed)?;
@@ -135,11 +140,16 @@ impl play::World for Mac {
     }
 }
 
+/// How long the voice, and a book left on the home page, stay in memory unused.
+fn unload_after() -> Duration {
+    // For testing both without two minutes' wait.
+    std::env::var("MURMUR_READER_UNLOAD").ok().and_then(|s| s.parse().ok()).map_or(play::UNLOAD, Duration::from_secs)
+}
+
 /// Starts the voice thread. It sleeps until told something.
 fn voice_thread(volume: f32, speed: f32, voice: String) -> Sender<Cmd> {
     let (tx, rx) = channel();
-    // For testing the unload without two minutes' wait.
-    let unload = std::env::var("MURMUR_READER_UNLOAD").ok().and_then(|s| s.parse().ok()).map_or(play::UNLOAD, Duration::from_secs);
+    let unload = unload_after();
     std::thread::spawn(move || {
         let emit = |e| {
             on_main(move || {
@@ -303,7 +313,7 @@ pub struct Play {
     /// `I` say how things stand, `B0.5` double click the list's row there, `Sb`, `Sc`, `Se` and `Sm`
     /// a trackpad scroll over the column beginning, going on, ending and coasting. Otherwise one letter: a key as for `--keys`, `u` scroll away, `b` back to reading, `p` picture,
     /// `c` click the next sentence, `d` double click it, `o` open the file again, `h` go home,
-    /// `k` back to the book, `n` open the other file, `x` quit.
+    /// `k` back to the book, `n` open the other file, `^` pointer onto Play, `x` quit.
     pub actions: Vec<(f64, String)>,
     /// Do not choose a sentence: carry on from the saved place.
     pub resume: bool,
@@ -324,6 +334,20 @@ struct Going {
     steps: Vec<bool>,
 }
 
+/// How a book was on screen when it was let go on the home page, to open it again the same way.
+struct Shelved {
+    book: String,
+    at: Option<history::At>,
+    /// Set by the user, not by fitting the window.
+    zoom: Option<f64>,
+    away: bool,
+    played: bool,
+    /// Whether a sentence was marked, or was about to be again.
+    marked: bool,
+    scrolled: bool,
+    had_mark: bool,
+}
+
 /// What was going on before a click: the mark, and whether it was being read.
 struct Before {
     mark: Option<reader::Mark>,
@@ -333,8 +357,10 @@ struct Before {
 #[derive(Default)]
 struct State {
     doc: Option<Document>,
-    /// A second copy of the file to copy pages from, dropped once all are copied: what PDFKit
-    /// keeps for every character asked about goes with it.
+    /// Pages are copied on a thread of its own, or, if that cannot be (a locked file), here in
+    /// slices, from a second copy of the file. Both are dropped once all are copied: what PDFKit
+    /// keeps for every character asked about goes with them.
+    copying: Option<pdf::Copying>,
     spare: Option<Document>,
     generation: u64,
     reader: Option<Reader>,
@@ -381,11 +407,16 @@ struct State {
     going: Option<Going>,
     /// Has been read aloud since it was opened, and not stopped or finished since.
     played: bool,
+    /// Holds what the file does not, a password given or a form filled in: not to be let go.
+    held_only_here: bool,
     /// The section last gone to and where that put the mark: two sections can share a place.
     picked: Option<(usize, Pos)>,
     /// A section with no text of its own is on show, its mark further on: that mark, and the
-    /// section, until the user scrolls or the reading moves.
-    held: Option<(Option<Pos>, usize)>,
+    /// section, until the user scrolls or the reading moves. A book back from the shelf is held the
+    /// same way, with no section, until it is played.
+    held: Option<(Option<Pos>, Option<usize>)>,
+    /// Back from the shelf: whether the view is away from the mark, until the mark is restored.
+    back_away: Option<bool>,
     /// The article that is open, in place of `doc`.
     article: Option<Open>,
     /// The latest press was on the glider, and a further press of it is being swallowed.
@@ -578,6 +609,7 @@ struct Ui {
     at_home: Cell<bool>,
     /// The books as last read from the library.
     books: RefCell<Vec<home::Item>>,
+    shelved: RefCell<Option<Shelved>>,
     /// Imports asked for and not yet done, and how many this round.
     waiting: Cell<usize>,
     round: Cell<usize>,
@@ -876,6 +908,14 @@ define_class!(
         fn progress(&self) {
             ui().inspect(|u| u.progress());
         }
+        #[unsafe(method(letGo))]
+        fn let_go(&self) {
+            ui().inspect(|u| u.let_go());
+        }
+        #[unsafe(method(giveBack))]
+        fn give_back(&self) {
+            audio::give_back_memory();
+        }
         #[unsafe(method(writeSoon))]
         fn write_soon(&self) {
             ui().inspect(|u| {
@@ -1039,7 +1079,11 @@ define_class!(
             if let Some(u) = ui() {
                 let from = note.object();
                 if from.as_deref().and_then(|o| o.downcast_ref::<NSView>()).is_some_and(|v| v.isDescendantOf(&u.view)) {
-                    u.form_changed();
+                    let hit = &*note.name() == unsafe { PDFViewAnnotationHitNotification };
+                    // PDFKit names the key in its documentation and nowhere else.
+                    let on = note.userInfo().and_then(|i| i.objectForKey(ns_string!("PDFAnnotationHit")));
+                    let kind = on.as_deref().and_then(|o| o.downcast_ref::<PDFAnnotation>()).and_then(|a| unsafe { a.r#type() });
+                    u.form_changed(fills_a_form(hit, kind.map(|k| k.to_string()).as_deref()));
                 }
             }
         }
@@ -1104,6 +1148,7 @@ define_class!(
             ui().inspect(|u| {
                 u.save();
                 u.quitting.set(true);
+                u.state.borrow_mut().copying = None;
                 u.sync_media();
             });
         }
@@ -1212,6 +1257,12 @@ define_class!(
         }
     }
 );
+
+/// Whether word from the form means the window now holds what the file does not: an edit that
+/// ended, or a hit on a widget, or on something that will not say what it is. A link's does not.
+fn fills_a_form(hit: bool, kind: Option<&str>) -> bool {
+    !hit || kind.is_none_or(|k| k == "Widget")
+}
 
 fn new_overlay(mtm: MainThreadMarker, page: &PDFPage) -> Option<Retained<NSView>> {
     let u = ui()?;
@@ -1569,8 +1620,9 @@ impl Ui {
         };
         // Before any page is made.
         darkpage::attach(doc.raw());
-        let spare = Document::load(path).ok();
         let locked = doc.locked();
+        // Only a locked file is copied from here: the password is not handed to another thread.
+        let spare = locked.then(|| Document::load(path).ok()).flatten();
         if locked && !self.unlock(&doc, spare.as_ref(), &name) {
             self.trip_failed();
             return;
@@ -1581,6 +1633,7 @@ impl Ui {
         // Only if it is as good as the one on screen; if not, that one does.
         let spare = spare.filter(|s| !s.locked() && s.pages() == doc.pages());
         let from = self.place_here();
+        let shelved = self.shelved.take().filter(|s| book.as_ref().is_some_and(|b| b.id == s.book));
         self.forget();
         *self.written.borrow_mut() = None;
         let saved = book.as_ref().and_then(|b| b.position.clone()).map(|p| Saved { page: library::page_within(p.page, doc.pages()), ..p });
@@ -1593,6 +1646,15 @@ impl Ui {
             s.opened = Some(start);
             s.book = book.as_ref().map(|b| b.id.clone());
             s.restoring = saved.clone().filter(|p| !p.snippet.is_empty()).map(reader::Restoring::new);
+            s.held_only_here = locked;
+            if let Some(was) = &shelved {
+                (s.scrolled, s.had_mark, s.played) = (was.scrolled, was.had_mark, was.played);
+                s.back_away = Some(was.away);
+                // Nothing was marked, so nothing is to be now: the saved sentence stays saved.
+                if !was.marked {
+                    s.restoring = None;
+                }
+            }
         }
         if let (Some(library), Some(b)) = (&self.library, &book) {
             let _ = library.opened(&b.id);
@@ -1615,6 +1677,15 @@ impl Ui {
         if let Some(page) = doc.page(saved.map_or(0, |p| p.page - 1)) {
             unsafe { self.view.goToPage(&page) };
         }
+        // A book let go comes back as it was left, not only at its saved place.
+        if let Some(was) = shelved {
+            if let Some(zoom) = was.zoom {
+                unsafe { self.view.setScaleFactor(zoom) };
+            }
+            if let Some(at) = was.at {
+                self.go_to_view(at);
+            }
+        }
         self.title();
         self.read_outline(path, &doc, locked);
         self.early();
@@ -1623,6 +1694,9 @@ impl Ui {
             if let Some(page) = doc.page(s.page - 1) {
                 unsafe { self.view.goToPage(&page) };
             }
+        }
+        if !locked {
+            self.copy_apart(path, &doc);
         }
         self.kick();
     }
@@ -2764,16 +2838,7 @@ impl Ui {
                 }
             }
         }
-        match spot.at {
-            history::At::Pdf { page, x, y } => {
-                let doc = self.state.borrow().doc.clone();
-                if let Some(page) = doc.and_then(|d| d.page(page)) {
-                    let to = unsafe { PDFDestination::initWithPage_atPoint(PDFDestination::alloc(), &page, NSPoint::new(x, y)) };
-                    unsafe { self.view.goToDestination(&to) };
-                }
-            }
-            history::At::Article { first, top } => self.page_run(&format!("murmur.back({first}, {top})")),
-        }
+        self.go_to_view(spot.at);
         if moves.is_none() {
             // Only the view has gone: following stops, unless it is back with the reading.
             self.user_scrolled();
@@ -2785,6 +2850,20 @@ impl Ui {
         self.title();
         self.update_bar();
         self.kick();
+    }
+
+    /// Puts back what was at the top of the view.
+    fn go_to_view(&self, at: history::At) {
+        match at {
+            history::At::Pdf { page, x, y } => {
+                let doc = self.state.borrow().doc.clone();
+                if let Some(page) = doc.and_then(|d| d.page(page)) {
+                    let to = unsafe { PDFDestination::initWithPage_atPoint(PDFDestination::alloc(), &page, NSPoint::new(x, y)) };
+                    unsafe { self.view.goToDestination(&to) };
+                }
+            }
+            history::At::Article { first, top } => self.page_run(&format!("murmur.back({first}, {top})")),
+        }
     }
 
     /// Whether this scroll is kept from the views for now or for good, and the earlier ones that
@@ -2955,7 +3034,9 @@ impl Ui {
         }
         // A file still being copied in is not to open over this.
         self.ticket.set(self.ticket.get() + 1);
-        self.at_home.set(true);
+        if !self.at_home.replace(true) {
+            unsafe { self.target.performSelector_withObject_afterDelay(sel!(letGo), None, unload_after().as_secs_f64()) };
+        }
         self.window.setBackgroundColor(Some(&theme::home()));
         self.view.setHidden(true);
         self.notice.setHidden(true);
@@ -2974,6 +3055,7 @@ impl Ui {
     /// The reading view, with whatever is in it.
     fn show_reading(&self) {
         let was = self.at_home.replace(false);
+        unsafe { NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(letGo), None) };
         *self.error.borrow_mut() = None;
         self.window.setBackgroundColor(Some(&theme::ground()));
         self.home.set_hidden(true);
@@ -3182,8 +3264,12 @@ impl Ui {
             self.next_fetch();
         }
         let done = library.remove(id, trash);
-        if done.is_ok() && self.state.borrow().book.as_deref() == Some(id) {
-            self.forget();
+        if done.is_ok() {
+            // The same file taken in again is a new book, not one come back.
+            self.shelved.borrow_mut().take_if(|s| s.book == id);
+            if self.state.borrow().book.as_deref() == Some(id) {
+                self.forget();
+            }
         }
         self.tried.borrow_mut().remove(id);
         if let Err(e) = done {
@@ -3230,7 +3316,13 @@ impl Ui {
 
     fn save(&self) {
         // On the home page it was saved on the way there.
-        let (Some(library), false) = (&self.library, self.at_home.get()) else { return };
+        if !self.at_home.get() {
+            self.write_place();
+        }
+    }
+
+    fn write_place(&self) {
+        let Some(library) = &self.library else { return };
         let Some(now) = self.place_now() else { return };
         if self.written.borrow().as_ref() == Some(&now) {
             return;
@@ -3257,7 +3349,7 @@ impl Ui {
 
     /// Marks the saved sentence once its page is laid out, ready for Space.
     fn restore_place(&self) {
-        let (at, asked, scrolled) = {
+        let (at, asked, away, stays) = {
             let mut s = self.state.borrow_mut();
             let s = &mut *s;
             let Some(r) = &mut s.reader else { return };
@@ -3277,14 +3369,27 @@ impl Ui {
             r.select(i);
             s.had_mark = true;
             let at = r.mark.as_ref().map(|m| m.pos);
-            let scrolled = s.scrolled && asked.steps.is_empty();
-            (at, asked, scrolled)
+            // A book back from the shelf is already as it was left, which wins over showing the
+            // mark. Arrows and Space pressed meanwhile are followed as ever.
+            match s.back_away.take().filter(|_| asked.steps.is_empty()) {
+                Some(away) => {
+                    let stays = !asked.plays;
+                    if stays {
+                        s.held = Some((at, None));
+                    }
+                    (at, asked, away, stays)
+                }
+                None => {
+                    let away = s.scrolled && asked.steps.is_empty();
+                    (at, asked, away, false)
+                }
+            }
         };
         let Some(at) = at else { return };
         self.log(&format!("restored p{} at {}", at.page, at.at));
         self.mark_changed();
-        self.state.borrow_mut().away = scrolled;
-        if !scrolled {
+        self.state.borrow_mut().away = away;
+        if !away && !stays {
             self.reveal();
         }
         self.seek(at, asked.plays && !self.at_home.get(), "restore position");
@@ -3316,6 +3421,11 @@ impl Ui {
     /// Drops the document. Whatever is still being worked on for it is ignored from here on.
     fn forget(&self) {
         self.hold_off();
+        let had = {
+            let s = self.state.borrow();
+            s.doc.is_some() || s.article.is_some()
+        };
+        self.shelved.take();
         // Outside any borrow: taking the view out of the window calls back.
         let article = self.state.borrow_mut().article.take();
         drop(article);
@@ -3331,6 +3441,41 @@ impl Ui {
         self.notice.setHidden(true);
         unsafe { self.view.setDocument(None) };
         self.update_bar();
+        if had {
+            self.give_back_soon();
+        }
+    }
+
+    /// Hands freed memory back a moment from now, once what was dropped is really gone.
+    fn give_back_soon(&self) {
+        unsafe {
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(giveBack), None);
+            self.target.performSelector_withObject_afterDelay(sel!(giveBack), None, 1.0);
+        }
+    }
+
+    /// Left on the home page: the book goes, and opening it again reads the file afresh. One the
+    /// library does not have, or that holds what its file does not, stays.
+    fn let_go(&self) {
+        if !self.at_home.get() || self.library.is_none() {
+            return;
+        }
+        let shelved = {
+            let s = self.state.borrow();
+            let Some(book) = s.book.clone().filter(|_| s.doc.is_some() && !s.held_only_here) else { return };
+            let marked = s.restoring.is_some() || s.reader.as_ref().is_some_and(|r| r.mark.is_some());
+            Shelved { book, at: None, zoom: None, away: s.away, played: s.played, marked, scrolled: s.scrolled, had_mark: s.had_mark }
+        };
+        let at = self.view_at();
+        let zoom = unsafe { (!self.view.autoScales()).then(|| self.view.scaleFactor()) };
+        // The voice may have got further while it was being paused. With no mark, the place
+        // saved on the way here stands.
+        if self.marked_pos().is_some() {
+            self.write_place();
+        }
+        self.forget();
+        *self.shelved.borrow_mut() = Some(Shelved { at, zoom, ..shelved });
+        self.log("book let go");
     }
 
     fn close(&self) {
@@ -3392,21 +3537,43 @@ impl Ui {
         let mut s = self.state.borrow_mut();
         if !s.ticking && s.doc.is_some() {
             s.ticking = true;
+            let wait = if s.copying.is_some() { LOOK } else { GAP };
             drop(s);
-            unsafe { self.target.performSelector_withObject_afterDelay(sel!(tick), None, GAP) };
+            unsafe { self.target.performSelector_withObject_afterDelay(sel!(tick), None, wait) };
         }
     }
 
-    /// One slice of copying, then any layout that can now be started.
+    /// Tells the copying thread where the reader is, or else copies one slice here; then starts
+    /// any layout that can now be.
     fn tick(&self) {
         let start = Instant::now();
-        let (doc, source, mut partial, mut have) = {
+        let doc = {
             let mut s = self.state.borrow_mut();
             s.ticking = false;
             let Some(doc) = s.doc.clone() else { return };
-            let have: Vec<bool> = s.pages.iter().map(Option::is_some).collect();
-            (doc.clone(), s.spare.clone().unwrap_or(doc), s.partial.take(), have)
+            doc
         };
+        let focus = self.focus(&doc);
+        let apart = self.state.borrow().copying.as_ref().map(|c| c.look_at(focus)).is_some();
+        if !apart {
+            self.copy_here(&doc, start, focus);
+        }
+        let more = {
+            let mut s = self.state.borrow_mut();
+            s.slowest = s.slowest.max(start.elapsed());
+            s.pages.iter().any(Option::is_none)
+        };
+        if !more {
+            self.copied();
+        }
+        self.lay(focus);
+        if more {
+            self.kick();
+        }
+    }
+
+    /// The index of the page to copy around.
+    fn focus(&self, doc: &Document) -> usize {
         // While reading, the pages around the reading matter more than those looked at.
         let playing = self.intent.get().playing;
         let seen = {
@@ -3414,8 +3581,76 @@ impl Ui {
             let mark = s.reader.as_ref().and_then(|r| r.mark.as_ref()).map(|m| m.pos.page);
             s.going.as_ref().map(|g| g.want).or(s.restoring.as_ref().map(|r| r.saved.page)).or(s.need).or(mark.filter(|_| playing))
         };
-        let seen = seen.unwrap_or_else(|| self.current(&doc) + 1);
-        let focus = self.state.borrow().reader.as_ref().map_or(seen, |r| r.focus(seen)) - 1;
+        let seen = seen.unwrap_or_else(|| self.current(doc) + 1);
+        self.state.borrow().reader.as_ref().map_or(seen, |r| r.focus(seen)) - 1
+    }
+
+    /// Every page is here: what they were copied from goes.
+    fn copied(&self) {
+        let (thread, spare) = {
+            let mut s = self.state.borrow_mut();
+            (s.copying.take(), s.spare.take())
+        };
+        drop((thread, spare));
+    }
+
+    /// Starts the copying thread on a book just opened.
+    fn copy_apart(&self, path: &Path, doc: &Document) {
+        let generation = self.state.borrow().generation;
+        let focus = self.focus(doc);
+        let copying = pdf::Copying::start(path, doc.pages(), focus, move |pages| {
+            on_main(move || {
+                if let Some(u) = ui() {
+                    u.took(generation, pages);
+                }
+            })
+        });
+        self.state.borrow_mut().copying = copying;
+    }
+
+    /// Pages from the copying thread, or word that it cannot copy them.
+    fn took(&self, generation: u64, pages: Option<Vec<(usize, Page)>>) {
+        let start = Instant::now();
+        let doc = {
+            let s = self.state.borrow();
+            let Some(doc) = s.doc.clone().filter(|_| s.generation == generation) else { return };
+            doc
+        };
+        let Some(pages) = pages else {
+            self.state.borrow_mut().copying = None;
+            return self.kick();
+        };
+        {
+            let mut s = self.state.borrow_mut();
+            for (i, p) in pages {
+                if let Some(slot) = s.pages.get_mut(i) {
+                    *slot = Some(Arc::new(p));
+                }
+            }
+        }
+        let focus = self.focus(&doc);
+        // `tick`, which says so otherwise, stands still during a scroll.
+        if let Some(c) = &self.state.borrow().copying {
+            c.look_at(focus);
+        }
+        let done = {
+            let mut s = self.state.borrow_mut();
+            s.slowest = s.slowest.max(start.elapsed());
+            s.pages.iter().all(Option::is_some)
+        };
+        if done {
+            self.copied();
+        }
+        self.lay(focus);
+    }
+
+    /// One slice of copying on the main thread.
+    fn copy_here(&self, doc: &Document, start: Instant, focus: usize) {
+        let (source, mut partial, mut have) = {
+            let mut s = self.state.borrow_mut();
+            let have: Vec<bool> = s.pages.iter().map(Option::is_some).collect();
+            (s.spare.clone().unwrap_or_else(|| doc.clone()), s.partial.take(), have)
+        };
         let mut done: Vec<(usize, Page)> = vec![];
         while start.elapsed() < SLICE {
             // Reading in a new page is one call into PDFKit that cannot be cut short (up to some
@@ -3438,23 +3673,10 @@ impl Ui {
                 break;
             }
         }
-        let more = {
-            let mut s = self.state.borrow_mut();
-            s.partial = partial;
-            for (i, p) in done {
-                s.pages[i] = Some(Arc::new(p));
-            }
-            s.slowest = s.slowest.max(start.elapsed());
-            have.contains(&false)
-        };
-        drop(source);
-        if !more {
-            let done = self.state.borrow_mut().spare.take();
-            drop(done);
-        }
-        self.lay(focus);
-        if more {
-            self.kick();
+        let mut s = self.state.borrow_mut();
+        s.partial = partial;
+        for (i, p) in done {
+            s.pages[i] = Some(Arc::new(p));
         }
     }
 
@@ -3493,6 +3715,8 @@ impl Ui {
             // clicked whatever it takes. The child reading it is held to a time, so this ends.
             let Some((cell, sentences)) = rest else { return };
             let (source, made) = sections::make(cell.wait(), &sentences, pages.len(), |n| pages.get(n.wrapping_sub(1)).map(|p| &**p));
+            // Let go of first, so that the window can shrink them where they are.
+            drop(pages);
             on_main(move || {
                 if let Some(u) = ui() {
                     u.made(generation, source, made);
@@ -3941,7 +4165,15 @@ impl Ui {
             unsafe { NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(&self.target, sel!(begin), None) };
             return self.begin();
         }
-        self.state.borrow_mut().note = None;
+        {
+            let mut s = self.state.borrow_mut();
+            s.note = None;
+            // A book back from the shelf is left as it was only until it is played: the reading
+            // is then to be shown.
+            if !self.intent.get().playing {
+                s.held = s.held.filter(|h| h.1.is_some());
+            }
+        }
         if self.intent.get().placed {
             if !self.intent.get().playing {
                 self.asked.set(Some(Instant::now()));
@@ -4064,6 +4296,8 @@ impl Ui {
 
     fn command(&self, c: bar::Command) {
         match c {
+            // A press may be coming: the voice is read now, so that it starts at once.
+            bar::Command::Over => self.send(Cmd::Warm),
             bar::Command::Back => self.arrow(false),
             bar::Command::Toggle => self.toggle(),
             bar::Command::Next => self.arrow(true),
@@ -4241,7 +4475,10 @@ impl Ui {
             }
         }
         s.picked = s.picked.and_then(|(i, at)| Some((now(i)?, at)));
-        s.held = s.held.and_then(|(at, i)| Some((at, now(i)?)));
+        s.held = s.held.and_then(|(at, i)| match i {
+            Some(i) => Some((at, Some(now(i)?))),
+            None => Some((at, None)),
+        });
         (s.sections, s.names) = (Rc::new(sections), Rc::new(names));
     }
 
@@ -4252,7 +4489,13 @@ impl Ui {
         }
         self.log(&format!("sections: {} from {source:?}", made.len()));
         self.set_sections(made);
-        self.state.borrow_mut().sectioned = true;
+        {
+            let mut s = self.state.borrow_mut();
+            s.sectioned = true;
+            // The last thing to be worked out from the pages in full.
+            s.pages.iter_mut().flatten().filter_map(Arc::get_mut).for_each(Page::shrink);
+        }
+        self.give_back_soon();
         self.update_bar();
     }
 
@@ -4327,7 +4570,10 @@ impl Ui {
 
     /// Dark pages have their notes in the tiles, so a form's new value shows only once they are
     /// drawn again: once, on the next turn of the run loop, however many notices ask.
-    fn form_changed(&self) {
+    fn form_changed(&self, filled: bool) {
+        if filled {
+            self.state.borrow_mut().held_only_here = true;
+        }
         thread_local!(static ASKED: Cell<bool> = const { Cell::new(false) });
         if darkpage::dark() && !ASKED.replace(true) {
             on_main(|| {
@@ -4399,7 +4645,7 @@ impl Ui {
         };
         {
             let s = self.state.borrow();
-            if let Some(i) = s.going.as_ref().map(|g| g.index).or(s.held.map(|h| h.1)) {
+            if let Some(i) = s.going.as_ref().map(|g| g.index).or(s.held.and_then(|h| h.1)) {
                 return Some(i);
             }
         }
@@ -4541,7 +4787,7 @@ impl Ui {
                     let Some(at) = at else { return };
                     (s.had_mark, s.picked) = (true, Some((index, at)));
                     // Further on than its page: that page stays on show.
-                    s.held = (at.page > section.at.page).then_some((Some(at), index));
+                    s.held = (at.page > section.at.page).then_some((Some(at), Some(index)));
                     at
                 };
                 self.mark_changed();
@@ -4566,7 +4812,7 @@ impl Ui {
                 {
                     let mut s = self.state.borrow_mut();
                     s.reader.as_mut().map(Reader::clear);
-                    s.held = Some((None, index));
+                    s.held = Some((None, Some(index)));
                 }
                 show();
                 self.mark_changed();
@@ -4598,6 +4844,9 @@ impl Ui {
         {
             let mut s = self.state.borrow_mut();
             (s.scrolled, s.held) = (true, None);
+            if let Some(away) = &mut s.back_away {
+                *away = true;
+            }
         }
         self.follow_section();
         let Some((top, bottom, height)) = self.mark_in_view() else { return };
@@ -5068,6 +5317,8 @@ impl Ui {
                 }
             }
             'b' => self.command(bar::Command::Follow),
+            // The pointer comes onto the play button.
+            '^' => self.command(bar::Command::Over),
             // A double click in the blank left margin.
             'm' => {
                 let at = self.view.convertPoint_toView(NSPoint::new(40.0, self.view.bounds().mid().y), None);
@@ -5826,7 +6077,7 @@ fn build(mtm: MainThreadMarker, shot: Option<Shot>) -> Rc<Ui> {
             None => stored_appearance(defaults.stringForKey(ns_string!("appearance")).map(|a| a.to_string()).as_deref()),
         }),
         size: Cell::new(Some(defaults.doubleForKey(ns_string!("articleSize"))).filter(|s| SIZES.contains(s)).unwrap_or(SIZE)), was_open: RefCell::default(), fetch: RefCell::default(), links: RefCell::default(), replay: RefCell::default(), media: Cell::default(), outputs: RefCell::new(media::Outputs::new(media::outputs().0)), quitting: Cell::new(false), fetching: RefCell::default(),
-        editor, library, jobs, covers, home, titlebar, corner, full: Cell::new(false), at_home: Cell::new(true), books: RefCell::default(), waiting: Cell::new(0), round: Cell::new(0),
+        editor, library, jobs, covers, home, titlebar, corner, full: Cell::new(false), at_home: Cell::new(true), books: RefCell::default(), shelved: RefCell::default(), waiting: Cell::new(0), round: Cell::new(0),
         history: RefCell::default(), before_link: RefCell::default(), swiper: RefCell::default(), held: RefCell::default(), held_on: Cell::new((false, 0, 0)), released: Cell::new(0.0), ticket: Cell::new(0), adding: RefCell::default(), error: RefCell::default(), tried: RefCell::default(), written: RefCell::default(),
         written_at: Cell::new(None), write_due: Cell::new(false), scripted: Cell::new(false),
         window, view, notice, target, shot, bar, glider, sectioned_at: Cell::new(None), section_due: Cell::new(false), voice_tx,
@@ -5880,6 +6131,17 @@ fn media_command(c: media::Command) -> isize {
 /// When the app was started, for timing.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
+/// Puts a test run's window, not yet ordered in, in the middle of the screen with the most pixels
+/// to the point, so that its pictures are sharp whatever else is plugged in.
+fn sharpest_screen(window: &NSWindow) {
+    // By message: NSScreen is not among the parts of AppKit's bindings asked for.
+    let screens: Retained<NSArray<AnyObject>> = unsafe { msg_send![objc2::class!(NSScreen), screens] };
+    let scale = |s: &AnyObject| -> f64 { unsafe { msg_send![s, backingScaleFactor] } };
+    let Some(screen) = screens.iter().max_by(|a, b| scale(a).total_cmp(&scale(b))) else { return };
+    let (room, size): (NSRect, NSSize) = (unsafe { msg_send![&*screen, visibleFrame] }, window.frame().size);
+    window.setFrameOrigin(NSPoint::new(room.mid().x - size.width / 2.0, room.mid().y - size.height / 2.0));
+}
+
 /// Runs the app, opening `file` if there is one.
 pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
     let _ = STARTED.set(Instant::now());
@@ -5905,6 +6167,7 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
     u.glider.set_sound(u.shot.is_some() || u.clicks_on());
     u.window.center();
     if shooting {
+        sharpest_screen(&u.window);
         // Out of the way of whoever is at the Mac: behind the desktop picture, where it is still
         // drawn and can still be pictured, and deaf to the real pointer.
         u.window.setLevel(i32::MIN as NSWindowLevel + 10);
@@ -5970,6 +6233,13 @@ pub fn run(file: Option<PathBuf>, shot: Option<Shot>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_link_followed_is_not_a_form_filled_in() {
+        use super::fills_a_form;
+        assert!(!fills_a_form(true, Some("Link")));
+        assert!(fills_a_form(true, Some("Widget")) && fills_a_form(true, None) && fills_a_form(false, None));
+    }
+
     #[test]
     fn unset_or_unknown_settings_are_match_mac_and_dark_pages_on() {
         use super::{stored_appearance, stored_dark_pages};

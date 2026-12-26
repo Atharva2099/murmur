@@ -168,7 +168,7 @@ pub struct Look {
 
 impl Look {
     pub fn new(page: &Page) -> Look {
-        let mut tops: Vec<Rect> = page.boxes.iter().filter(|b| sound(b)).copied().collect();
+        let mut tops: Vec<Rect> = page.boxes_in(0..usize::MAX).filter(sound).collect();
         tops.sort_unstable_by(|a, b| b.y1.total_cmp(&a.y1));
         let mut all: Vec<f64> = tops.iter().map(|b| b.y1 - b.y0).collect();
         let mid = all.len() / 2;
@@ -215,9 +215,8 @@ pub fn bars(page: &Page, start: usize, end: usize, kind: Kind, look: &Look) -> V
 /// The same before clipping.
 fn stretches(page: &Page, start: usize, end: usize, usual: f64) -> Vec<Rect> {
     let mut out: Vec<Rect> = vec![];
-    let end = end.min(page.boxes.len());
-    for b in &page.boxes[start.min(end)..end] {
-        if !sound(b) {
+    for b in page.boxes_in(start..end) {
+        if !sound(&b) {
             continue;
         }
         if let Some(last) = out.last_mut() {
@@ -232,7 +231,7 @@ fn stretches(page: &Page, start: usize, end: usize, usual: f64) -> Vec<Rect> {
                 continue;
             }
         }
-        out.push(*b);
+        out.push(b);
     }
     out
 }
@@ -585,6 +584,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shrunken_boxes_put_the_bars_where_they_were() {
+        let mut p = Page { number: 1, width: 600.0, height: 10_000.0, text: vec![], boxes: vec![], dropped: 0, small: vec![] };
+        // Fractions that `f32` cannot hold, far up a tall page: three lines, the middle one tall.
+        for (line, tall) in [(0.0, 0.0), (1.0, 9.7), (2.0, 0.0)] {
+            for k in 0..40 {
+                let (x, top) = (71.3 + k as f64 * 5.4321, 9713.37 - line * 13.29);
+                p.boxes.push(Rect { x0: x, y0: top - 11.11 - tall, x1: x + 5.4321, y1: top });
+            }
+        }
+        let bars_of = |p: &Page| [(0, 120), (3, 77), (41, 500)].map(|(a, b)| bars(p, a, b, Kind::Body, &Look::new(p)));
+        let was = bars_of(&p);
+        p.shrink();
+        assert!(p.boxes.is_empty() && p.small.len() == 120);
+        for (a, b) in was.iter().zip(&bars_of(&p)) {
+            assert!(!a.is_empty() && a.len() == b.len());
+            for (a, b) in a.iter().zip(b) {
+                assert!([a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01), "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_saved_place_keeps_through_keys_before_it_is_ready() {
         let saved = Saved { page: 4, at: 9, snippet: "words".into(), looked: false };
         let mut r = Restoring::new(saved.clone());
@@ -620,7 +641,7 @@ mod tests {
 
     /// A page from lines of (x, top, text): each letter 5 wide, lines 10 tall.
     fn page(number: usize, lines: &[(f64, f64, &str)]) -> Page {
-        let mut p = Page { number, width: 600.0, height: 800.0, text: vec![], boxes: vec![], dropped: 0 };
+        let mut p = Page { number, width: 600.0, height: 800.0, text: vec![], boxes: vec![], dropped: 0, small: vec![] };
         for &(x, top, text) in lines {
             for (i, c) in text.encode_utf16().enumerate() {
                 p.text.push(c);

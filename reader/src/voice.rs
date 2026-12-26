@@ -1,5 +1,6 @@
 //! The voice, copied from Murmur's `engine.rs`. The model and the voices are Murmur's own files.
 
+use crate::pieces::Pieces;
 use ptts::checkpoint::{Checkpoint, ResolveOptions};
 use ptts::preprocess::Lang;
 use ptts::synth::{DeviceKind, Quant, Session, SpeechOptions, SpeechStream, Synth};
@@ -55,10 +56,13 @@ impl Voice {
         // Murmur's model, read and never written. This app downloads nothing.
         let dir = home() + "/model";
         check(dir.as_ref())?;
+        let pieces = Pieces::open(&std::path::Path::new(&dir).join(FILES[2])).ok_or(DAMAGED)?;
         // What the library says is left out: it can be long, and names files in full.
         let ck = Checkpoint::resolve(dir, ResolveOptions { quant: Quant::Q80, weights: None }).map_err(|_| DAMAGED.to_string())?;
         let synth = ck
             .builder(Lang::En)
+            // Ours, in place of the one ptts would read the same file with.
+            .tokenizer(Box::new(pieces))
             .device(DeviceKind::Cpu)
             .inline_decode(true)
             .build()
@@ -68,7 +72,8 @@ impl Voice {
     pub fn rate(&self) -> u32 {
         self.synth.sample_rate()
     }
-    pub fn stream(&mut self, voice: &str, say: &str, seed: u64) -> Result<SpeechStream, String> {
+    /// Reads the voice and makes its session, as the first sentence would.
+    pub fn ready(&mut self, voice: &str) -> Result<&Session, String> {
         if self.session.as_ref().is_none_or(|s| s.0 != voice) {
             self.session = None;
             let file = format!("{}/voices/{voice}.safetensors", home());
@@ -81,7 +86,10 @@ impl Voice {
             let s = self.synth.session_default(&SpeechOptions::default().voice(voice)).map_err(|_| DAMAGED.to_string())?;
             self.session = Some((voice.into(), s));
         }
-        self.session.as_ref().unwrap().1.stream_seeded(say, seed).map_err(|e| e.to_string())
+        Ok(&self.session.as_ref().unwrap().1)
+    }
+    pub fn stream(&mut self, voice: &str, say: &str, seed: u64) -> Result<SpeechStream, String> {
+        self.ready(voice)?.stream_seeded(say, seed).map_err(|e| e.to_string())
     }
 }
 
@@ -105,9 +113,28 @@ pub fn seams(say: &str) -> (Vec<f32>, Vec<f32>) {
     (marks, joints)
 }
 
+/// How near a joint a pause must be to count as inside it, as a fraction of the sentence.
+const NEAR: f32 = 0.12;
+/// Characters a second faster than the voice speaks: at most 20.6 was measured (123 sentences,
+/// three voices, half of them under 15.1). So a sentence still being made lasts at least this long.
+const FASTEST: f32 = 22.0;
+
+/// Seconds of `say`'s sound that can be played while the rest is still being made: what lies safely
+/// before the first place a gap could be closed. Everything, if there is no such place; nothing,
+/// if the part would be too short, at this speed, to last until the rest is made.
+pub fn early(say: &str, speed: f32) -> f32 {
+    let Some(&first) = seams(say).1.first() else { return f32::INFINITY };
+    let len = say.trim_end().len() as f32;
+    // Less 0.3 s: half of a long pause, which starts that far before its middle.
+    let safe = (first - NEAR) * len / FASTEST - 0.3;
+    // The sentence is made several times faster than it is said.
+    if safe >= (len / 60.0).max(0.5) * speed { safe } else { 0.0 }
+}
+
 /// Closes gaps the voice left inside a name or number, whatever the name. Other pauses are the
-/// sentence's own rhythm and stay.
-pub fn close_gaps(pcm: &mut Vec<f32>, rate: u32, say: &str) {
+/// sentence's own rhythm and stay. Nothing before the sample `from` is touched: it has been sent to
+/// be heard, and a gap that reaches back into it stays.
+pub fn close_gaps(pcm: &mut Vec<f32>, rate: u32, say: &str, from: usize) {
     const KEEP: usize = 5;
     let (marks, joints) = seams(say);
     let win = rate as usize / 100;
@@ -123,8 +150,9 @@ pub fn close_gaps(pcm: &mut Vec<f32>, rate: u32, say: &str) {
         // Under 80 ms is how a "p" or "t" sounds, not a pause.
         if n >= 8 {
             let t = (i + n / 2 - a) as f32 / (b - a) as f32;
-            if near(&joints, t) < near(&marks, t) && near(&joints, t) < 0.12 {
-                cuts.push((i + KEEP / 2 + 1) * win..(i + n - KEEP / 2) * win);
+            let start = (i + KEEP / 2 + 1) * win;
+            if near(&joints, t) < near(&marks, t) && near(&joints, t) < NEAR && start >= from {
+                cuts.push(start..(i + n - KEEP / 2) * win);
             }
         }
         i += n.max(1);
@@ -174,14 +202,14 @@ mod tests {
         let say = "It was worse, and also GPT 6 point 3 won it.";
         let mut pcm = [tone(800), quiet(200), tone(550), quiet(200), tone(1100)].concat();
         let before = pcm.len();
-        close_gaps(&mut pcm, 24000, say);
+        close_gaps(&mut pcm, 24000, say, 0);
         let cut = (before - pcm.len()) / 24;
         assert!((130..=170).contains(&cut), "{cut} ms");
         let mut prose = [tone(800), quiet(200), tone(800)].concat();
         let n = prose.len();
-        close_gaps(&mut prose, 24000, "People often stop to think here");
+        close_gaps(&mut prose, 24000, "People often stop to think here", 0);
         assert_eq!(prose.len(), n);
-        close_gaps(&mut vec![], 24000, "3");
-        close_gaps(&mut quiet(500), 24000, "3 4");
+        close_gaps(&mut vec![], 24000, "3", 0);
+        close_gaps(&mut quiet(500), 24000, "3 4", 0);
     }
 }

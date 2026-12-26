@@ -328,8 +328,10 @@ pub fn child(args: &[OsString]) -> i32 {
     match args {
         [what, file] if what == "inspect" => match inspect(file.as_ref()) {
             Some(i) => {
-                print!("{} {}\n{}", i.pages, u8::from(i.locked), i.title.unwrap_or_default());
-                0
+                // Not `print!`, which panics when the app has quit and nobody is listening.
+                use std::io::Write;
+                let said = format!("{} {}\n{}", i.pages, u8::from(i.locked), i.title.unwrap_or_default());
+                i32::from(std::io::stdout().write_all(said.as_bytes()).and_then(|()| std::io::stdout().flush()).is_err())
             }
             None => BROKEN,
         },

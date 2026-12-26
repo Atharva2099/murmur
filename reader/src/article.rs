@@ -751,7 +751,7 @@ pub fn sentences(a: &Article) -> (Output, Page) {
         }
     }
     let boxes = vec![Default::default(); all.len()];
-    (out, Page { number: 1, width: 0.0, height: 0.0, text: all, boxes, dropped: 0 })
+    (out, Page { number: 1, width: 0.0, height: 0.0, text: all, boxes, dropped: 0, small: vec![] })
 }
 
 /// A word for the block each sentence is in, for the developer command.

@@ -26,6 +26,27 @@ pub struct Page {
     pub boxes: Vec<Rect>,
     /// Units past the most that is read of one page, left out of `text`.
     pub dropped: usize,
+    /// The boxes again at half the size, in place of `boxes` once nothing more is to be laid out.
+    pub small: Vec<[f32; 4]>,
+}
+
+impl Page {
+    /// Keeps the boxes as `f32`, which is well within a hundredth of a point on any page.
+    pub fn shrink(&mut self) {
+        self.small = self.boxes.iter().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v as f32)).collect();
+        self.boxes = Vec::new();
+    }
+
+    /// The boxes of the units in `range`, as many of them as there are.
+    pub fn boxes_in(&self, range: Range<usize>) -> impl Iterator<Item = Rect> + '_ {
+        let of = |len: usize| range.start.min(range.end).min(len)..range.end.min(len);
+        let wide = |b: &[f32; 4]| {
+            let [x0, y0, x1, y1] = b.map(f64::from);
+            Rect { x0, y0, x1, y1 }
+        };
+        // One of the two is empty.
+        self.boxes[of(self.boxes.len())].iter().copied().chain(self.small[of(self.small.len())].iter().map(wide))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,15 +282,15 @@ fn sideways(p: &Page) -> Vec<(Range<usize>, u16)> {
     out
 }
 
-/// The page with its text upright: a page mostly set in one other direction is turned, boxes and
-/// all, so that it lays out like any other.
-fn upright(p: &Page) -> Page {
+/// A page mostly set in one direction other than upright, turned, boxes and all, so that it lays
+/// out like any other. None for a page that is upright already, which is then not copied.
+fn upright(p: &Page) -> Option<Page> {
     let inked = |r: Range<usize>| p.text[r].iter().filter(|&&u| !matches!(u, 9 | 10 | 13 | 32)).count();
     let mut count: HashMap<u16, usize> = HashMap::new();
     for (r, way) in sideways(p) {
         *count.entry(way).or_default() += inked(r);
     }
-    let way = count.into_iter().find(|&(_, n)| n * 2 > inked(0..p.text.len())).map_or(0, |c| c.0);
+    let way = count.into_iter().find(|&(_, n)| n * 2 > inked(0..p.text.len())).map(|c| c.0).filter(|&w| w != 0)?;
     let (w, h) = (p.width, p.height);
     let turn = |b: &Rect| match way {
         _ if b.x1 <= b.x0 && b.y1 <= b.y0 => *b,
@@ -279,7 +300,7 @@ fn upright(p: &Page) -> Page {
         _ => *b,
     };
     let (width, height) = if way == 90 || way == 270 { (h, w) } else { (w, h) };
-    Page { number: p.number, width, height, text: p.text.clone(), boxes: p.boxes.iter().map(turn).collect(), dropped: p.dropped }
+    Some(Page { number: p.number, width, height, text: p.text.clone(), boxes: p.boxes.iter().map(turn).collect(), dropped: p.dropped, small: vec![] })
 }
 
 /// The page's string cut at its newlines, each piece with its box. Sideways stretches (a margin
@@ -604,7 +625,7 @@ fn numbered_label(row: &str) -> bool {
 
 /// Running headers, footers and page numbers: which lines of page `i` go, and why. A row in
 /// heading type is never one; nor, when in doubt, is anything else.
-fn furniture(rows: &[[Option<Row>; 2]], lines: &[Vec<Line>], pages: &[Page], i: usize) -> Vec<(usize, Reason)> {
+fn furniture(rows: &[[Option<Row>; 2]], lines: &[Vec<Line>], pages: &[&Page], i: usize) -> Vec<(usize, Reason)> {
     let mut out = vec![];
     let near = i.saturating_sub(WINDOW)..(i + WINDOW + 1).min(pages.len());
     let t = typical(&lines[near.clone()]);
@@ -1136,7 +1157,7 @@ impl Para {
     }
 
     /// The anchors of bytes `r`: one for each unbroken stretch of a page.
-    fn anchors(&self, r: Range<usize>, pages: &[Page]) -> Vec<Anchor> {
+    fn anchors(&self, r: Range<usize>, pages: &[&Page]) -> Vec<Anchor> {
         let mut out: Vec<Anchor> = vec![];
         let first = self.from.partition_point(|f| f.0 < r.start);
         for &(_, page, start, end) in self.from[first..].iter().take_while(|f| f.0 < r.end) {
@@ -1217,7 +1238,7 @@ fn stretches(l: &Line, p: &Page) -> Vec<(Anchor, String)> {
 }
 
 /// Lists the text under each anchor as not spoken.
-fn list(reason: Reason, anchors: &[Anchor], pages: &[Page], out: &mut Output) {
+fn list(reason: Reason, anchors: &[Anchor], pages: &[&Page], out: &mut Output) {
     for &at in anchors {
         if let Ok(i) = pages.binary_search_by_key(&at.page, |p| p.number) {
             out.removed.push(Removed { reason, text: source(&pages[i], at), at });
@@ -1245,7 +1266,7 @@ pub fn spoken(plain: &str, ranges: Vec<Range<usize>>, shown: usize) -> Vec<(Rang
 }
 
 /// One block to sentences.
-fn speak(block: &Block, continues: bool, words: &Words, pages: &[Page], out: &mut Output) {
+fn speak(block: &Block, continues: bool, words: &Words, pages: &[&Page], out: &mut Output) {
     let mut para = Para::default();
     for l in &block.lines {
         para.add(l, words);
@@ -1328,7 +1349,8 @@ fn speak(block: &Block, continues: bool, words: &Words, pages: &[Page], out: &mu
 /// side; only the vocabulary for hyphens draws on everything given.
 pub fn layout<P: std::borrow::Borrow<Page>>(pages: &[P]) -> Output {
     let mut out = Output::default();
-    let pages: Vec<Page> = pages.iter().map(|p| upright(p.borrow())).collect();
+    let turned: Vec<Option<Page>> = pages.iter().map(|p| upright(p.borrow())).collect();
+    let pages: Vec<&Page> = turned.iter().zip(pages).map(|(t, p)| t.as_ref().unwrap_or(p.borrow())).collect();
     let pages = &pages[..];
     out.cut = pages.iter().filter(|p| p.dropped > 0).map(|p| (p.number, p.dropped)).collect();
     let (mut lines, sideways): (Vec<Vec<Line>>, Vec<Vec<Line>>) = pages
@@ -1583,7 +1605,7 @@ mod tests {
     }
 
     fn page(number: usize, lines: &[L]) -> Page {
-        let mut p = Page { number, width: 612.0, height: 792.0, text: vec![], boxes: vec![], dropped: 0 };
+        let mut p = Page { number, width: 612.0, height: 792.0, text: vec![], boxes: vec![], dropped: 0, small: vec![] };
         for (n, L(top, size, segs)) in lines.iter().enumerate() {
             if n > 0 {
                 p.text.push(10);
@@ -2026,7 +2048,7 @@ mod tests {
     /// The page as it looks turned a quarter anticlockwise, so that its text reads upwards.
     fn on_its_side(p: &Page) -> Page {
         let boxes = p.boxes.iter().map(|b| if b.x1 > b.x0 { Rect { x0: p.height - b.y1, y0: b.x0, x1: p.height - b.y0, y1: b.x1 } } else { *b }).collect();
-        Page { number: p.number, width: p.height, height: p.width, text: p.text.clone(), boxes, dropped: 0 }
+        Page { number: p.number, width: p.height, height: p.width, text: p.text.clone(), boxes, dropped: 0, small: vec![] }
     }
 
     #[test]

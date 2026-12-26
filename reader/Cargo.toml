@@ -15,10 +15,13 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 # For web articles: a page loaded out of sight, and the blocks its answers arrive in.
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKNavigation", "WKNavigationDelegate", "WKNavigationAction", "WKNavigationResponse", "WKUIDelegate", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKURLSchemeHandler", "WKURLSchemeTask", "WKSnapshotConfiguration", "WKWebpagePreferences", "WKContentRuleList", "WKContentRuleListStore", "WKPreferences", "WKFrameInfo", "WKUserScript", "WKUserContentController", "WKSecurityOrigin"] }
 block2 = "0.6.2"
-# Already in the lockfile through the tokenizer; here for the library's index.
+# For the library's index and the voice's tokenizer file.
 serde_json = "1"
-# The voice, as Murmur builds it. "hf" only adds the tokenizer: nothing here downloads.
-ptts = { version = "=0.10.1", features = ["hf", "accelerate"], default-features = false }
+# The voice, as Murmur builds it, but without "hf": that only adds Hugging Face's tokenizer, and
+# pieces.rs does its job. Nothing here downloads.
+ptts = { version = "=0.10.1", features = ["accelerate"], default-features = false }
+# The tokenizer trait of ptts speaks in this crate's errors.
+xn = "0.2.16"
 
 # Debug builds are not needed here; should one be made, it is kept small.
 [profile.dev]

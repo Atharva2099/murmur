@@ -5,7 +5,7 @@
 use crate::theme;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::cell::RefCell;
@@ -83,6 +83,8 @@ pub struct State {
 
 /// What was asked for.
 pub enum Command {
+    /// The pointer has come onto the play button.
+    Over,
     Back,
     Toggle,
     Next,
@@ -117,6 +119,15 @@ define_class!(
         fn next(&self, _sender: Option<&AnyObject>) {
             (self.ivars().send)(Command::Next);
         }
+        // Only the play button is watched.
+        #[unsafe(method(mouseEntered:))]
+        fn entered(&self, _event: &NSEvent) {
+            (self.ivars().send)(Command::Over);
+        }
+        // AppKit sends this to whoever asked about entering, without first asking whether it can
+        // be received.
+        #[unsafe(method(mouseExited:))]
+        fn exited(&self, _event: &NSEvent) {}
         #[unsafe(method(follow:))]
         fn follow(&self, _sender: Option<&AnyObject>) {
             (self.ivars().send)(Command::Follow);
@@ -317,6 +328,9 @@ impl Bar {
         // Only the symbol takes the button's colour: no circle round it. On light paper the
         // accent is too faint for it, and the light button's colour is the dark one anyway.
         play.setContentTintColor(Some(&theme::button()));
+        let watch = NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveInActiveApp | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, watch, Some(&actions), None) };
+        play.addTrackingArea(&area);
         for m in [&speed, &voice] {
             m.setContentTintColor(Some(&theme::ink()));
         }
@@ -399,5 +413,18 @@ impl Bar {
         self.main.show(state.shown);
         self.follow.show(state.shown && state.away);
         *self.last.borrow_mut() = (state, window);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::ClassType;
+
+    #[test]
+    fn what_watches_the_play_button_hears_the_pointer_come_and_go() {
+        for told in [sel!(mouseEntered:), sel!(mouseExited:)] {
+            assert!(Actions::class().instance_method(told).is_some(), "{told:?}");
+        }
     }
 }

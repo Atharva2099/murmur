@@ -209,6 +209,15 @@ A history like a browser's, kept in memory only, at most 100 places.
 - Leaving a document by Back does what Home does: reading stops and the place is saved. Back inside a document never stops the voice.
 - **Controls:** two chevrons in the title bar, the Go menu (⌘[, ⌘], and Home ⇧⌘H), mouse buttons 4 and 5, and a two-finger swipe when nothing under the pointer can scroll that way.
 
+### Faster and smaller (done)
+Measured in [docs/performance.md](../docs/performance.md), with what was tried and left out.
+
+- **PDFKit's own text recognition is off**, through an undocumented switch that is checked first. Words on scanned pages cannot be selected.
+- **Page text is copied on a thread of its own**, from its own `PDFDocument`; nothing of PDFKit's crosses threads. Locked files are still copied on the main thread.
+- **A book is let go** after two minutes on the home page, unless something of it exists only in memory (a password, a filled-in form).
+- **The voice loads when the pointer reaches Play**, and a sentence plays up to its first number while the rest is made.
+- **`pieces.rs` is our own tokenizer**, for this voice's file only. A new voice with another kind of file needs it extended.
+
 ### 6. Polish
 Do these in the order you miss them: OCR for scanned pages, Murmur's speed dial, find in EPUBs, covers, a choice of themes and fonts, Liquid Glass, and support for Reduce Motion.
 

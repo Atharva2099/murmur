@@ -21,6 +21,7 @@ mod library;
 mod media;
 mod pdf;
 mod pictures;
+mod pieces;
 mod play;
 mod raindrop;
 mod reader;
