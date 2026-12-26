@@ -1,4 +1,10 @@
-/target
-/voice-tests
-/dist
-/.claude_session
+target/
+/murmur/voice-tests
+/murmur/dist
+/reader/samples
+.claude_session
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+*.jsonl

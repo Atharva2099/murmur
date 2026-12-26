@@ -19,7 +19,7 @@ Murmur is a lightweight Rust macOS menu bar app (`~/Applications/Murmur.app`) th
 1. Clone the repository (or `git pull` an existing checkout):
    ```sh
    git clone https://github.com/Atharva2099/murmur.git
-   cd murmur
+   cd murmur/murmur
    ```
 2. **Warn the user before running `./install.sh` on a rebuild.**
    - On first install, `./install.sh` downloads the model and voices (SHA-256 verified), builds the release binary, creates a local code-signing certificate in `~/Library/Application Support/Murmur/signing.keychain-db`, stores its password in the login keychain as `"Murmur signing"`, signs `Murmur.app` with the hardened runtime, and installs it to `~/Applications/Murmur.app`.
@@ -43,7 +43,7 @@ Murmur needs Accessibility permission to read pages, listen for the global **⌥
 
 ## Verify Without Accessibility Permission
 
-Agents usually cannot press global hotkeys or inspect other apps' windows, so verify the build offline:
+Agents usually cannot press global hotkeys or inspect other apps' windows, so verify the build offline from the repo's `murmur/` folder:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"

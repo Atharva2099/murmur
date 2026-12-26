@@ -1,0 +1,120 @@
+/* The reading view of an article, after Safari's Reader: a card on a plain ground, Charter, and
+   the contents beside it when there is room. --size (the text size) is set by the app: ⌘+ ⌘- ⌘0.
+   The colours are theme.rs's, repeated here; a test holds the two together. */
+:root {
+  color-scheme: light dark;
+  --size: 19px;
+  --serif: Charter, "Iowan Old Style", Georgia, serif;
+  --sans: -apple-system, ui-sans-serif, sans-serif;
+  --edge: rgba(0, 0, 0, 0.12);
+  --ground: #e9e2d0; --side: #e9e2d0; --paper: #fbf7ec; --ink: #2a2c3a; --head: #1b2136; --soft: #5e5f6e;
+  --line: #dcd3be; --block: #f2edde; --link: #34498a; --mark: #fad978; --mark-ink: #1b1d26;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --edge: rgba(0, 0, 0, 0.35);
+    --ground: #171b28; --side: #171b28; --paper: #1f2434; --ink: #dad7cd; --head: #f3eedf; --soft: #9ca0b2;
+    --line: #343b52; --block: #1b202e; --link: #f0bc5a; --mark: #6a5120; --mark-ink: #fff3d2;
+  }
+}
+/* Increase Contrast. */
+@media (prefers-contrast: more) {
+  :root {
+    --ground: #e9e2d0; --side: #e9e2d0; --paper: #fbf7ec; --ink: #14151f; --head: #0b0f1f; --soft: #3a3b47;
+    --line: #7d745c; --block: #f2edde; --link: #22346e; --mark: #fad978; --mark-ink: #1b1d26;
+  }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root {
+    --ground: #171b28; --side: #171b28; --paper: #1f2434; --ink: #edebe4; --head: #ffffff; --soft: #c3c6d4;
+    --line: #767e9c; --block: #1b202e; --link: #f0bc5a; --mark: #6a5120; --mark-ink: #ffffff;
+  }
+}
+html { background: var(--ground); }
+body {
+  margin: 0;
+  padding: 0 24px;
+  color: var(--ink);
+  font: var(--size)/1.6 var(--serif);
+  -webkit-font-smoothing: antialiased;
+}
+/* The card: full height, a column of 36em with room at its sides. */
+article {
+  box-sizing: border-box;
+  max-width: 43.6em;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 48px 3.8em 170px;    /* the foot clears the playback bar */
+  background: var(--paper);
+  box-shadow: 0 0 14px var(--edge);
+  overflow-wrap: break-word;
+}
+/* A narrow window: the card is the window. The ticks are at the right. */
+@media (max-width: 760px) {
+  body { padding: 0; background: var(--paper); }
+  article { max-width: none; box-shadow: none; padding: 36px 48px 170px 28px; }
+}
+h1, h2, h3, h4, h5, h6 { color: var(--head); line-height: 1.25; font-weight: 700; margin: 1.6em 0 0.7em; letter-spacing: -0.01em; }
+h1.title { font-size: 1.85em; margin: 0 0 0.4em; }
+h2 { font-size: 1.4em; }
+h3 { font-size: 1.18em; }
+h4, h5, h6 { font-size: 1em; }
+.byline { color: var(--soft); font-size: 0.8em; margin: 0 0 2em; padding-bottom: 1.3em; border-bottom: 1px solid var(--line); }
+p { margin: 0 0 1em; }
+a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 0.15em; }
+ul, ol { padding-left: 1.4em; margin: 0 0 1em; }
+li { margin: 0.3em 0; }
+blockquote { margin: 1.3em 0; padding: 0 0 0 1em; border-left: 3px solid var(--line); color: var(--soft); }
+code { font: 0.84em/1.5 ui-monospace, Menlo, monospace; background: var(--block); border-radius: 4px; padding: 0.1em 0.3em; }
+pre { overflow-x: auto; background: var(--block); border-radius: 8px; padding: 14px 16px; margin: 1.3em 0; }
+pre code { background: none; padding: 0; }
+figure { margin: 1.6em 0; text-align: center; }
+/* Charts are drawn for a white page. */
+img { max-width: 100%; height: auto; border-radius: 10px; background: #fff; }
+figcaption { color: var(--soft); font-size: 0.76em; line-height: 1.45; margin-top: 0.8em; text-align: left; }
+/* Under a table or a figure of words; and the name over a part of one. */
+td.r, th.r { text-align: right; }
+td.c, th.c { text-align: center; }
+.caption { color: var(--soft); font-size: 0.76em; line-height: 1.45; }
+.label { color: var(--head); font-size: 0.8em; font-weight: 650; margin-bottom: 0.2em; }
+.missing { color: var(--soft); font-size: 0.8em; border: 1px dashed var(--line); border-radius: 6px; padding: 1em; }
+/* Wide things scroll within themselves, never the page. */
+.wide, .equation { overflow-x: auto; margin: 1.5em 0; }
+table { border-collapse: collapse; font-size: 0.76em; line-height: 1.45; min-width: 100%; }
+th, td { border-bottom: 1px solid var(--line); padding: 7px 12px 7px 0; text-align: left; vertical-align: top; }
+th { border-bottom-width: 2px; color: var(--head); }
+.equation { text-align: center; }
+math { font-size: 1.05em; }
+/* Small words about the text, and its furniture, stay in the system's font. */
+.byline, figcaption, .caption, table, .missing, .toc { font-family: var(--sans); }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2.2em 25%; }
+/* The sentence being read. Colour and shadow only, so that nothing moves as it does. */
+.mark { background: var(--mark); color: var(--mark-ink); border-radius: 3px; box-shadow: 0 0 0 2px var(--mark); -webkit-box-decoration-break: clone; }
+.mark a, .mark code { color: inherit; background: transparent; }
+
+/* The contents, beside the card when page.js finds room for both (html.contents). The section
+   ticks lie over its right edge. */
+.toc { display: none; }
+html.contents body { padding-right: 320px; }
+html.contents .toc {
+  display: block;
+  box-sizing: border-box;
+  position: fixed;
+  top: 0; right: 0; bottom: 0;
+  width: 300px;
+  overflow-y: auto;
+  padding: 84px 52px 140px 22px;
+  background: var(--side);
+  color: var(--soft);
+  font-size: 14px;
+  line-height: 1.4;
+  -webkit-user-select: none;
+}
+.toc h2 { font-size: 17px; margin: 0 0 12px; display: flex; align-items: center; gap: 9px; }
+.toc svg { width: 17px; height: 17px; flex: none; }
+.toc ol { list-style: none; margin: 0; padding: 0; counter-reset: entry; }
+.toc li { margin: 0; counter-increment: entry; }
+.toc a { display: flex; gap: 0.35em; padding: 4px 0; color: inherit; text-decoration: none; }
+.toc a::before { content: counter(entry) "."; flex: none; min-width: 1.2em; text-align: right; }
+.toc a:hover { color: var(--ink); }
+.toc a[aria-current] { color: var(--head); font-weight: 600; }

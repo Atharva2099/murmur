@@ -1,0 +1,72 @@
+# Both builds side by side, three rounds, 26 December 2026. Memory is the physical footprint, cpu the total so far.
+# before = commit b7388e3, after = the version described in performance.md. Both windows on the 2x screen.
+
+# Round 1
+before open, before play                232 MB  cpu   0:03.26
+before speaking                         256 MB  cpu   0:04.38
+before paused                           259 MB  cpu   0:04.52
+before voice unloaded                   122 MB  cpu   0:04.55
+before home                             141 MB  cpu   0:04.69
+    phys_footprint_peak: 262 MB
+after  open, before play                  206 MB  cpu   0:03.37
+after  speaking                           239 MB  cpu   0:04.39
+after  paused                             239 MB  cpu   0:04.60
+after  voice unloaded                     111 MB  cpu   0:04.62
+after  home                                85 MB  cpu   0:04.80
+    phys_footprint_peak: 240 MB
+
+# Round 2
+before open, before play                221 MB  cpu   0:03.10
+before speaking                         244 MB  cpu   0:04.05
+before paused                           246 MB  cpu   0:04.20
+before voice unloaded                   113 MB  cpu   0:04.22
+before home                             124 MB  cpu   0:04.34
+    phys_footprint_peak: 252 MB
+after  open, before play                  195 MB  cpu   0:02.99
+after  speaking                           223 MB  cpu   0:03.94
+after  paused                             212 MB  cpu   0:04.12
+after  voice unloaded                     103 MB  cpu   0:04.14
+after  home                                83 MB  cpu   0:04.29
+    phys_footprint_peak: 231 MB
+
+# Round 3
+before open, before play                236 MB  cpu   0:03.14
+before speaking                         233 MB  cpu   0:04.10
+before paused                           225 MB  cpu   0:04.25
+before voice unloaded                   146 MB  cpu   0:04.28
+before home                             129 MB  cpu   0:04.41
+    phys_footprint_peak: 237 MB
+after  open, before play                  187 MB  cpu   0:02.95
+after  speaking                           212 MB  cpu   0:03.93
+after  paused                             212 MB  cpu   0:04.07
+after  voice unloaded                      99 MB  cpu   0:04.10
+after  home                                85 MB  cpu   0:04.26
+    phys_footprint_peak: 230 MB
+
+# Opening at page 200, one run at a time (ms), then Space 4 s in. The new build has the pointer put on Play 0.6 s before.
+before clickable: 266 all pages copied: 3653 full layout: 4250 slowest slice: 29.0  press to sound: 626
+after  clickable: 151 all pages copied: 1848 full layout: 2457 slowest slice: 0.0  press to sound: 346
+before clickable: 266 all pages copied: 3660 full layout: 4270 slowest slice: 29.0  press to sound: 553
+after  clickable: 150 all pages copied: 1870 full layout: 2473 slowest slice: 0.0  press to sound: 345
+before clickable: 268 all pages copied: 3648 full layout: 4247 slowest slice: 28.9  press to sound: 608
+after  clickable: 168 all pages copied: 1896 full layout: 2491 slowest slice: 0.0  press to sound: 334
+
+# Next sentence, voice loaded: ms until it is heard. Its first number comes late enough for the new way.
+If Vt is an unbiased estimat	after	68
+If Vt is an unbiased estimat	after	68
+If Vt is an unbiased estimat	after	81
+If Vt is an unbiased estimat	before	1484
+If Vt is an unbiased estimat	before	1498
+If Vt is an unbiased estimat	before	1615
+The DP target is an estimate	after	73
+The DP target is an estimate	after	79
+The DP target is an estimate	after	90
+The DP target is an estimate	before	1336
+The DP target is an estimate	before	1364
+The DP target is an estimate	before	1420
+The task seems to break down	after	101
+The task seems to break down	after	76
+The task seems to break down	after	96
+The task seems to break down	before	1138
+The task seems to break down	before	1144
+The task seems to break down	before	1158

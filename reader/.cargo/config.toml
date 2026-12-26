@@ -1,0 +1,3 @@
+# Half the cores, so that a build leaves the Mac usable and cool.
+[build]
+jobs = 4
