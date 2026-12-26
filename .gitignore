@@ -3,3 +3,8 @@ target/
 /murmur/dist
 /reader/samples
 .claude_session
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+*.jsonl
