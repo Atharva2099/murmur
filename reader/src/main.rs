@@ -8,19 +8,25 @@ mod article;
 mod web;
 mod audio;
 mod bar;
+mod browse;
 mod cover;
 mod darkpage;
 mod fetch;
 mod glider;
+mod history;
 mod home;
+mod keychain;
 mod layout;
 mod library;
 mod media;
 mod pdf;
 mod pictures;
 mod play;
+mod raindrop;
 mod reader;
 mod sections;
+mod shelf;
+mod sidebar;
 #[allow(dead_code)]
 mod text;
 mod theme;
@@ -269,11 +275,12 @@ fn article_command(args: &[std::ffi::OsString]) -> Result<(), String> {
 
 /// `shot <file> --page N [--sentence K] [--size WxH] [--zoom F] [--click] [--at x,y] [--keys rrl] [--dark] [--white] out.png`:
 /// for checking the window's drawing and clicks (`--white`: dark PDF pages off). Not for users, so not in the usage line.
+/// `--shelf` (with `--search`, `--view V`, `--pick N`) prints the home page's list as text.
 /// With no file, the home page is pictured; `--search words`, `--focus N` and `--exercise` are for
 /// it, and `--menu` also pictures the book menu. `shot`, `play` and `add` use a library only if
 /// `MURMUR_READER_DATA` names one.
 fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
-    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, white: false, out: PathBuf::new(), play: None, search: String::new(), focus: None, menu: false, exercise: false, bottom: false, resize: vec![], drop: vec![] };
+    let mut out = ui::Shot { page: 1, sentence: None, zoom: 1.0, click: false, at: None, keys: String::new(), size: (900.0, 1000.0), dark: false, light: false, white: false, out: PathBuf::new(), play: None, search: String::new(), focus: None, menu: false, exercise: false, bottom: false, resize: vec![], drop: vec![], shelf: false, view: String::new(), pick: None, script: String::new() };
     let mut files = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -299,6 +306,10 @@ fn shot(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, ui::Shot)> {
             Some("--focus") => out.focus = Some(value()?.parse().ok()?),
             Some("--menu") => out.menu = true,
             Some("--exercise") => out.exercise = true,
+            Some("--shelf") => out.shelf = true,
+            Some("--home") => out.script = value()?.into(),
+            Some("--view") => out.view = value()?.into(),
+            Some("--pick") => out.pick = Some(value()?.parse().ok()?),
             Some("--bottom") => out.bottom = true,
             Some("--drop") => out.drop.push(PathBuf::from(value()?)),
             Some("--resize") => {
@@ -356,6 +367,20 @@ fn list_sections(file: &std::path::Path, to: &mut impl Write) -> Result<std::io:
     Ok(found.iter().try_for_each(|s| writeln!(to, "{} {} {} {}", s.level, s.at.page, s.at.at, s.title)).and_then(|()| to.flush()))
 }
 
+/// Whether these are only what macOS itself starts an app with: a process serial number, or
+/// `-Apple…` and `-NS…` defaults, each with its value.
+fn from_macos(args: &[std::ffi::OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        let a = a.to_string_lossy();
+        let pair = (a.starts_with("-Apple") || a.starts_with("-NS")) && args.next().is_some();
+        if !pair && !a.starts_with("-psn_") {
+            return false;
+        }
+    }
+    true
+}
+
 fn main() {
     // One core is already ten times faster than speech; more only burns battery. Set here, before
     // any thread starts, which is what makes changing the environment safe.
@@ -366,7 +391,13 @@ fn main() {
         Some(cover::COMMAND) => std::process::exit(cover::child(&raw[1..])),
         // Finder and `open` start the app with nothing, or with flags of their own.
         None => return ui::run(None, None),
-        Some(a) if a.starts_with('-') => return ui::run(None, None),
+        Some(a) if a.starts_with('-') => {
+            if from_macos(&raw) {
+                return ui::run(None, None);
+            }
+            eprintln!("unknown option: {a}\n{USAGE}");
+            std::process::exit(2);
+        }
         Some("open") if raw.len() == 2 => return ui::run(Some(PathBuf::from(&raw[1])), None),
         // Fills a test library, never the user's own: it needs to be told where.
         Some("add") => {
@@ -465,5 +496,21 @@ mod tests {
         let pages: Vec<_> = (0..doc.pages()).map(|i| doc.capture(i)).collect();
         let out = layout::layout(&pages);
         assert_eq!((layout::unaccounted(&pages, &out), &out.cut[..]), (vec![], &[][..]));
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::from_macos;
+
+    #[test]
+    fn only_what_macos_passes_starts_the_app() {
+        let args = |a: &[&str]| from_macos(&a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
+        for yes in [&[][..], &["-psn_0_1234"], &["-AppleLanguages", "(en)"], &["-NSDocumentRevisionsDebugMode", "YES", "-psn_0_1"]] {
+            assert!(args(yes), "{yes:?}");
+        }
+        for no in [&["--help"][..], &["-h"], &["--version"], &["-x"], &["-AppleLanguages"], &["-psn_0_1", "--help"], &["-"]] {
+            assert!(!args(no), "{no:?}");
+        }
     }
 }

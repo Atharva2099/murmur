@@ -59,6 +59,12 @@ reader/src/
 ├── pictures.rs  finds the pictures and coloured boxes of a PDF page, which keep their colours
 ├── bar.rs       playback bar, and its looks
 ├── home.rs      milestone 3: home page and book menu, and their looks
+├── history.rs   Back and Forward: the places been to, and what counts as one (no AppKit)
+├── sidebar.rs   the home page's sidebar and plain words that can be clicked
+├── browse.rs    what the home page shows: views, filters, order, wording (no AppKit)
+├── shelf.rs     the library and Raindrop joined into one list
+├── raindrop.rs  the read-only Raindrop connection: sync, copy on disk, covers
+├── keychain.rs  the Raindrop token in the Keychain
 ├── reader.rs    playback loop: play, pause, next, back, jump, unload
 ├── voice.rs     speech, copied
 ├── audio.rs     audio output, copied
@@ -184,11 +190,30 @@ Colours from the icon, in light and dark: `theme.rs` has them all, and `article.
 - Known limits: transparent pictures sit on a white box; photos painted as a tiling pattern are mapped; typing into a form on a dark page is untested (switch to white pages if it misbehaves).
 - Three undocumented calls (`pageBackgroundColorHint`, `enableBackgroundImages:`, `_setDrawsBackground:`) only prevent a white flash. The app works without them.
 
+### Raindrop and the home page: step 1, reading only (done)
+The user's Raindrop.io account is the place for saved links, folders, tags and stars, so that saving from a phone or browser shows up here. Raindrop stays in charge; the app shows it and keeps a copy for offline.
+
+- **Nothing in Raindrop is changed:** the only request there is is a GET.
+- **Token:** Raindrop's personal "Test token", pasted once into the home page, kept in the login Keychain, sent only to `https://api.raindrop.io` and never through a redirect. After Cancel, everything is as before Connect. Disconnect wins: a token that cannot be deleted is not used again, and the delete is retried at the next start.
+- **Sync:** at start, on coming back to the window, every 5 minutes while it shows, and on demand. Raindrop has no "changed since", so each sync reads everything, up to 20,000 items at 100 requests a minute; above 1,000 items a full read is skipped for up to an hour when the counts, folders and newest page are unchanged. The list is replaced only by a whole one.
+- **Opening:** links and articles are fetched and read here; when there is no article in them they open in the browser, remembered for 7 days. Videos, pictures and files open in the browser.
+- **Kept here only:** books, places, the copy (`raindrop.json`) and small covers (`raindrop-covers/`, about 200 MB at most).
+- **Looks:** true black in dark on the home page only; plain rows, no boxes. PDF and article pages keep their indigo.
+- **Next:** step 2, starring, tagging, moving and adding from the Mac; step 3, highlights both ways.
+
+### Back and Forward (done)
+A history like a browser's, kept in memory only, at most 100 places.
+
+- **A place** is a home view (folder, tag, kind, search, scroll, focused card), a document, or a spot in a document that was left by a link, a contents entry or a section jump. Jumps within 2 seconds count as one. Typing, scrolling, folding and syncing add nothing.
+- Places that no longer exist are passed over. A place counts only once it is on screen, so an abandoned or failed opening leaves the history where the screen is.
+- Leaving a document by Back does what Home does: reading stops and the place is saved. Back inside a document never stops the voice.
+- **Controls:** two chevrons in the title bar, the Go menu (⌘[, ⌘], and Home ⇧⌘H), mouse buttons 4 and 5, and a two-finger swipe when nothing under the pointer can scroll that way.
+
 ### 6. Polish
 Do these in the order you miss them: OCR for scanned pages, Murmur's speed dial, find in EPUBs, covers, a choice of themes and fonts, Liquid Glass, and support for Reduce Motion.
 
 ## 5. Rules
-1. The app goes online only to fetch an article the user has added a link to. Nothing else makes a network request, and what is read aloud stays on the Mac.
+1. The app goes online only to fetch an article the user has added or opened, and, once the user has connected Raindrop, to read their Raindrop and fetch its cover pictures. Nothing else makes a network request, and what is read aloud stays on the Mac.
 2. Imported files are untrusted: malformed ones give an error, not a crash.
 3. Pure logic has unit tests, including the playback loop's unload and drain states.
 4. Memory and app size are **measured, not promised**. Record both at the end of milestones 2, 4 and 5, counting WebKit's helper processes, and set targets from those numbers.

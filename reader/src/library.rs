@@ -141,7 +141,7 @@ pub fn title(own: Option<&str>, file_name: &str) -> String {
 }
 
 /// Lower case, without accents or width differences.
-fn folded(s: &str) -> String {
+pub fn folded(s: &str) -> String {
     autoreleasepool(|_| {
         let s = NSString::from_str(s);
         // Case, diacritic and width insensitive, in no particular language.
@@ -151,6 +151,7 @@ fn folded(s: &str) -> String {
 }
 
 /// Whether a search finds a book, by its title or its file's name.
+#[cfg(test)]
 pub fn matches(query: &str, title: &str, name: &str) -> bool {
     let q = folded(query.trim());
     q.is_empty() || folded(title).contains(&q) || folded(name).contains(&q)

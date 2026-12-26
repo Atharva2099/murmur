@@ -23,7 +23,9 @@ pub enum Event {
     /// A click, on sentence `n` if on one.
     Click { n: Option<usize>, count: isize },
     /// The first sentence on screen, whether the mark is, and whether the user did the scrolling.
-    Scroll { first: usize, seen: bool, user: bool },
+    Scroll { first: usize, top: f64, seen: bool, user: bool },
+    /// Whether what is under the pointer can scroll to the left or right.
+    Side { left: bool, right: bool },
     /// A press on entry `i` of the contents, counted as the sections are.
     Contents(usize),
     /// The page's process has stopped.
@@ -43,7 +45,8 @@ fn read(text: &str, generation: u64, count: usize) -> Option<Event> {
         "ready" => Some(Event::Ready),
         "click" => Some(Event::Click { n: number("n"), count: v.get("count")?.as_u64()?.min(9) as isize }),
         "contents" => number("n").map(Event::Contents),
-        "scroll" => Some(Event::Scroll { first: number("first")?, seen: flag("seen")?, user: flag("user")? }),
+        "scroll" => Some(Event::Scroll { first: number("first")?, top: v.get("top").and_then(|t| t.as_f64()).unwrap_or(0.0), seen: flag("seen")?, user: flag("user")? }),
+        "side" => Some(Event::Side { left: flag("left")?, right: flag("right")? }),
         _ => None,
     }
 }

@@ -803,20 +803,39 @@ pub fn sniff(b: &[u8]) -> Option<&'static str> {
 // ---- The pictures ----
 
 #[derive(Default)]
-struct Downloads {
+pub struct Downloads {
     urls: Vec<String>,
     next: usize,
     finished: usize,
     /// Which picture each task is for, and what has come of it.
     tasks: HashMap<usize, (usize, Vec<u8>)>,
     got: HashMap<usize, Vec<u8>>,
+    /// Those that asking again will not help: too large, not a picture, gone or led elsewhere.
+    never: HashSet<usize>,
     local: bool,
     over: bool,
+    limits: Limits,
+}
+
+/// How many at once, how large each and all of them may be, how long, and where they may be.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub at_once: usize,
+    pub each: usize,
+    pub all: usize,
+    pub time: Duration,
+    pub allowed: fn(&str, bool) -> bool,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { at_once: AT_ONCE, each: PICTURE_MOST, all: PICTURES_MOST, time: PICTURES_TIME, allowed }
+    }
 }
 
 impl Downloads {
     fn start(&mut self, session: &NSURLSession) {
-        while !self.over && self.tasks.len() < AT_ONCE && self.next < self.urls.len() {
+        while !self.over && self.tasks.len() < self.limits.at_once && self.next < self.urls.len() {
             let i = self.next;
             self.next += 1;
             match NSURL::URLWithString(&NSString::from_str(&self.urls[i])) {
@@ -848,7 +867,32 @@ fn disposition(challenge: &NSURLAuthenticationChallenge) -> NSURLSessionAuthChal
 }
 
 fn download(urls: Vec<String>, local: bool) -> (Retained<NSURLSession>, Arc<Mutex<Downloads>>) {
-    let shared = Arc::new(Mutex::new(Downloads { urls, local, ..Default::default() }));
+    download_within(urls, local, Limits::default())
+}
+
+/// The pictures that came, by their place in `urls`; for a thread other than the main one, which
+/// it holds until all have come or the time is up.
+pub fn download_and_wait(urls: Vec<String>, local: bool, limits: Limits) -> (HashMap<usize, Vec<u8>>, HashSet<usize>) {
+    let count = urls.len();
+    let (session, shared) = download_within(urls, local, limits);
+    let since = Instant::now();
+    loop {
+        {
+            let mut d = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if d.finished >= count || d.over || since.elapsed() > limits.time {
+                d.over = true;
+                let got = (std::mem::take(&mut d.got), std::mem::take(&mut d.never));
+                drop(d);
+                session.invalidateAndCancel();
+                return got;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn download_within(urls: Vec<String>, local: bool, limits: Limits) -> (Retained<NSURLSession>, Arc<Mutex<Downloads>>) {
+    let shared = Arc::new(Mutex::new(Downloads { urls, local, limits, ..Default::default() }));
     let delegate: Retained<Receiver> = {
         let this = Receiver::alloc().set_ivars(shared.clone());
         unsafe { msg_send![super(this), init] }
@@ -858,7 +902,7 @@ fn download(urls: Vec<String>, local: bool) -> (Retained<NSURLSession>, Arc<Mute
     config.setHTTPCookieStorage(None);
     config.setURLCache(None);
     config.setURLCredentialStorage(None);
-    config.setTimeoutIntervalForResource(PICTURES_TIME.as_secs_f64());
+    config.setTimeoutIntervalForResource(limits.time.as_secs_f64());
     // The session holds its delegate until it is invalidated.
     let session = unsafe { NSURLSession::sessionWithConfiguration_delegate_delegateQueue(&config, Some(ProtocolObject::from_ref(&*delegate)), None) };
     shared.lock().unwrap_or_else(|e| e.into_inner()).start(&session);
@@ -883,7 +927,10 @@ define_class!(
 
         #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
         fn redirected(&self, _s: &NSURLSession, _t: &NSURLSessionTask, _r: &NSHTTPURLResponse, request: &NSURLRequest, answer: &DynBlock<dyn Fn(*mut NSURLRequest)>) {
-            let local = self.ivars().lock().unwrap_or_else(|e| e.into_inner()).local;
+            let (local, allowed) = {
+                let d = self.ivars().lock().unwrap_or_else(|e| e.into_inner());
+                (d.local, d.limits.allowed)
+            };
             let to = request.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
             let next = if allowed(&to, local) { request as *const NSURLRequest as *mut NSURLRequest } else { std::ptr::null_mut() };
             answer.call((next,));
@@ -891,13 +938,18 @@ define_class!(
 
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
         fn completed(&self, session: &NSURLSession, task: &NSURLSessionTask, error: Option<&NSError>) {
-            let ok = error.is_none() && task.response().and_then(|r| r.downcast_ref::<NSHTTPURLResponse>().map(|r| r.statusCode())) == Some(200);
+            let status = task.response().and_then(|r| r.downcast_ref::<NSHTTPURLResponse>().map(|r| r.statusCode()));
+            let ok = error.is_none() && status == Some(200);
             let mut d = self.ivars().lock().unwrap_or_else(|e| e.into_inner());
             let Some((i, bytes)) = d.tasks.remove(&task.taskIdentifier()) else { return };
             d.finished += 1;
+            // A redirect that was not followed ends here with its own status.
+            if matches!(status, Some(300..400 | 404 | 410)) || ok && sniff(&bytes).is_none() {
+                d.never.insert(i);
+            }
             let kept: usize = d.got.values().map(Vec::len).sum();
             if ok && !d.over && sniff(&bytes).is_some() {
-                if kept + bytes.len() <= PICTURES_MOST {
+                if kept + bytes.len() <= d.limits.all {
                     d.got.insert(i, bytes);
                 } else {
                     // The room for pictures is spent: no more are asked for.
@@ -913,9 +965,12 @@ define_class!(
         #[unsafe(method(URLSession:dataTask:didReceiveData:))]
         fn received(&self, _s: &NSURLSession, task: &NSURLSessionDataTask, data: &NSData) {
             let mut d = self.ivars().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, bytes)) = d.tasks.get_mut(&task.taskIdentifier()) {
-                if bytes.len() + data.len() > PICTURE_MOST {
+            let each = d.limits.each;
+            if let Some((i, bytes)) = d.tasks.get_mut(&task.taskIdentifier()) {
+                if bytes.len() + data.len() > each {
                     bytes.clear();
+                    let i = *i;
+                    d.never.insert(i);
                     task.cancel();
                 } else {
                     bytes.extend_from_slice(&data.to_vec());

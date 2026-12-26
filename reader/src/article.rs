@@ -203,6 +203,25 @@ pub fn normalise(input: &str, local: bool) -> Result<Link, String> {
     Ok(Link { url: format!("{scheme_out}://{host}{port}{path}{query}"), upgraded: scheme == "http" && !plain_http })
 }
 
+/// Whether a picture's address is one for a server out in the world: https, with a full host name,
+/// and not an address of this Mac or of a network at home. What a name resolves to is not looked at.
+pub fn public_https(address: &str) -> bool {
+    if !address.starts_with("https://") {
+        return false;
+    }
+    let Ok(link) = normalise(address, false) else { return false };
+    let authority = link.url.trim_start_matches("https://").split(['/', '?']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    let home = |a: Ipv4Addr| a.is_private() || a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64;
+    if let Ok(a) = host.parse::<Ipv6Addr>() {
+        return a.segments()[0] & 0xfe00 != 0xfc00 && !a.to_ipv4().is_some_and(home);
+    }
+    !ipv4(host).is_some_and(home) && !host.ends_with(".local") && !host.ends_with(".internal")
+}
+
 /// Whether a host means this Mac, or no more than the wire it is on: loopback, unspecified and
 /// link-local, however the address is written. Addresses on the local network are not.
 fn this_mac(host: &str) -> bool {
@@ -238,7 +257,7 @@ fn ipv4(host: &str) -> Option<Ipv4Addr> {
 // ---- Reading what was found, or what was saved ----
 
 /// Characters that hide, reorder or break text, never kept.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}' | '\u{e000}' | '\u{e001}' | '\u{fff9}'..='\u{fffb}')
 }
 

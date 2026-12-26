@@ -42,10 +42,13 @@ Keys, with a document open:
 - Space plays or pauses. Left and Right step a sentence back or on. Esc stops. [ and ] change the speed.
 - Option-Up and Option-Down go to the previous or next section.
 - Cmd-O opens a file, Cmd-Shift-N adds an article from a link, Cmd-Shift-H goes to the library.
+- Cmd-[ and Cmd-] go back and forward, as in a browser: between folders, searches, books and articles, and to where you were before following a link or jumping to a section. The arrows at the top left, a two-finger swipe and a mouse's side buttons do the same. These work on the home page too.
 - Cmd-+, Cmd-- and Cmd-0 change the size.
 - Cmd-Shift-D switches between dark and white PDF pages when the app is dark. View > Appearance follows the Mac, or stays light or dark.
 
 Media keys and AirPods work while something is being read or is paused: play and pause, and next or previous sentence (a double or triple squeeze). Before anything has been played, and after Esc, at the end, on the library page or with no document, they are left to your other apps. Now Playing shows only "Murmur Reader", never what you are reading. If the headphones disconnect, or the Mac goes to sleep, reading pauses.
+
+**Raindrop (optional).** The home page can show your [Raindrop.io](https://raindrop.io) folders, tags, stars and links, and read the articles in them aloud. Click "Connect Raindrop…" at the bottom of the sidebar and paste a Test token from Raindrop's settings (Integrations, create an app, open it). It only reads: nothing in your Raindrop is changed. The token is kept in your Mac's Keychain. Once connected, the app contacts Raindrop to stay up to date and fetches cover pictures from the sites they are on.
 
 The library (copies of your files, saved articles and your places in them) is in `~/Library/Application Support/Murmur Reader`.
 

@@ -40,7 +40,28 @@ const note = () => {
   anchor = b && {n, top: b.top};
   return n;
 };
-const report = user => post({t: 'scroll', first: note(), seen: inView(), user});
+const report = user => {
+  const first = note();
+  post({t: 'scroll', first, top: anchor ? Math.round(anchor.top) : 0, seen: inView(), user});
+};
+// Whether what is under the pointer can still be scrolled to the left or the right, so that two
+// fingers there scroll it and do not go back.
+let under = null, side = '';
+const sideways = () => {
+  let left = scrollX > 0, right = scrollX + root.clientWidth < root.scrollWidth - 1;
+  for (let e = under; e && e !== document.body && e !== root; e = e.parentElement) {
+    if (e.scrollWidth > e.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(e).overflowX)) {
+      left = left || e.scrollLeft > 0;
+      right = right || e.scrollLeft + e.clientWidth < e.scrollWidth - 1;
+    }
+  }
+  if (side !== left + ' ' + right) {
+    side = left + ' ' + right;
+    post({t: 'side', left, right});
+  }
+};
+addEventListener('mouseover', e => { under = e.target.nodeType === 1 ? e.target : e.target.parentElement; sideways(); }, {passive: true});
+addEventListener('scroll', sideways, {passive: true, capture: true});
 // The contents beside the card only where both fit without squeezing it: the card is 43.6em, the
 // list 300px, and a margin each side.
 const toc = document.querySelector('.toc');
@@ -87,6 +108,13 @@ window.murmur = {
   go(n) {
     const b = box(n);
     if (b && n !== order[0]) move(b.top - 16, false);
+  },
+  // Back to a spot noted before a jump.
+  back(n, top) {
+    const b = box(n);
+    // Nothing noted yet means the page had not been scrolled.
+    if (n === order[0] && top <= 0) window.scrollTo(0, 0);
+    else if (b) move(b.top - top, false);
   },
   size(px) {
     note();
